@@ -29,10 +29,79 @@ class VideoPicker(
     private val editor = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
     fun mode(full: Boolean) { stop(); editor.visibility = if (full) View.GONE else View.VISIBLE }
     fun busy(value: Boolean) { strip.isEnabled = !value; quality.isEnabled = !value }
+    private var cache: PreviewCache? = null
+    private var caching: Job? = null
+    private var local: java.io.File? = null
+    private var sourceLink: String? = null
+    private var sourceIndex = 1
+    private var tried = false
+    private val cacheAction = Button(a)
+
+    private fun clearCache() {
+        caching?.cancel()
+        caching = null
+        cache?.close()
+        cache = null
+        local = null
+        tried = false
+        cacheAction.visibility = View.GONE
+    }
+
+    private fun fallback() {
+        if (tried) {
+            if (local != null) hint.text = "此預覽檔無法解碼，請重新偵測或用秒數剪輯。"
+            return
+        }
+        if (editor.visibility == View.VISIBLE) downloadPreview()
+    }
+
+    private fun downloadPreview() {
+        val link = sourceLink ?: return
+        if (caching?.isActive == true) return
+        tried = true
+        stop()
+        frames.reset()
+        cache?.close()
+        val session = PreviewCache(a.applicationContext)
+        cache = session
+        local = null
+        preview.visibility = View.GONE
+        cacheAction.visibility = View.VISIBLE
+        cacheAction.text = "取消快取"
+        hint.text = "正在準備低畫質預覽…"
+        val n = sourceIndex
+        caching = a.lifecycleScope.launch {
+            try {
+                val file = session.fetch(link,n) { value ->
+                    hint.post {
+                        if (cache === session && local == null)
+                            hint.text = "正在快取預覽：$value%"
+                    }
+                }
+                ensureActive()
+                if (cache !== session) return@launch
+                local = file
+                cacheAction.visibility = View.GONE
+                preview.visibility = View.VISIBLE
+                thumbnails()
+                if (length == 0) hint.text = "預覽已快取，請按預覽讀取長度。"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (cache === session) {
+                    cache = null
+                    session.close()
+                    cacheAction.text = "重試本機預覽"
+                    hint.text = if (e.message?.startsWith("預覽需") == true) e.message
+                        else "快取失敗，請檢查網絡或更新擷取引擎。仍可用秒數剪輯。"
+                }
+            }
+        }
+    }
+
     private fun thumbnails() {
         val src = options.lastOrNull { it.preview != null }
-        stage.visibility = if (src != null) View.VISIBLE else View.GONE
-        frames.load(src,length,read(start))
+        stage.visibility = if (src != null || local != null) View.VISIBLE else View.GONE
+        frames.load(src,length,read(start),local) { fallback() }
     }
     private var options = emptyList<Quality>()
     private var job: Job? = null
@@ -60,6 +129,16 @@ class VideoPicker(
         editor.addView(strip,-1,(64*a.resources.displayMetrics.density).toInt())
         editor.addView(hint)
         editor.addView(preview)
+        editor.addView(cacheAction)
+        cacheAction.setOnClickListener {
+            if (caching?.isActive == true) {
+                clearCache()
+                tried = true
+                hint.text = "已取消快取。"
+                cacheAction.visibility = View.VISIBLE
+                cacheAction.text = "重試本機預覽"
+            } else downloadPreview()
+        }
         strip.onCut = { lo,hi,t ->
             if (player.visibility == View.VISIBLE) stop()
             setTimes(lo,hi)
@@ -73,7 +152,7 @@ class VideoPicker(
         end.doAfterTextChanged { syncFields() }
         a.lifecycle.addObserver(object: androidx.lifecycle.DefaultLifecycleObserver {
             override fun onStop(owner: androidx.lifecycle.LifecycleOwner) { stop() }
-            override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) { frames.reset(); cancelProbe() }
+            override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) { frames.reset(); clearCache(); cancelProbe() }
         })
         detect()
     }
@@ -100,6 +179,9 @@ class VideoPicker(
         key = newKey
         cancelProbe()
         stop()
+        clearCache()
+        sourceLink = link
+        sourceIndex = n
         frames.reset()
         stage.visibility = View.GONE
         length = 0
@@ -131,7 +213,10 @@ class VideoPicker(
                 if (length > 0 && (read(end) > length || read(start) >= length))
                     setTimes(read(start).takeIf { it in 0 until length } ?: 0,length)
                 syncFields()
+                cacheAction.text = "使用本機預覽"
+                cacheAction.visibility = View.VISIBLE
                 thumbnails()
+                if (preview.visibility == View.GONE) fallback()
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
                 info.text = "偵測失敗。請確認連結、網絡及公開權限，或更新擷取引擎後重試。仍可用自動畫質下載。"
@@ -201,7 +286,7 @@ class VideoPicker(
         }
         if (ready) { beginPlayback(); return }
         val source = selected?.takeIf { it.preview != null } ?:
-            options.lastOrNull { it.preview != null && !it.silent } ?: options.last { it.preview != null }
+            options.lastOrNull { it.preview != null && !it.silent } ?: options.lastOrNull { it.preview != null }
         preview.isEnabled = false
         preview.text = "正在載入預覽…"
         still.visibility = View.GONE
@@ -209,6 +294,7 @@ class VideoPicker(
         player.setOnErrorListener { _,_,_ ->
             stop()
             preview.text = "預覽失敗，點此重試"
+            fallback()
             true
         }
         player.setOnCompletionListener { pause() }
@@ -222,7 +308,11 @@ class VideoPicker(
             }
             if (runCatching { times() }.getOrNull() == (lo to hi)) beginPlayback() else pause()
         }
-        runCatching { player.setVideoURI(Uri.parse(source.preview!!), source.headers) }
-            .onFailure { stop(); preview.text = "預覽失敗，點此重試" }
+        runCatching {
+            val file = local
+            if (file != null) player.setVideoPath(file.absolutePath)
+            else requireNotNull(source).let { player.setVideoURI(Uri.parse(it.preview!!), it.headers) }
+        }
+            .onFailure { stop(); preview.text = "預覽失敗，點此重試"; fallback() }
     }
 }

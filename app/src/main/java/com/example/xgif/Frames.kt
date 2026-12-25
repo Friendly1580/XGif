@@ -47,9 +47,9 @@ class Frames(private val a: ComponentActivity, val strip: Filmstrip, val image: 
     }
     private fun position(i: Int) = (duration-1)*i/strip.frames.lastIndex
 
-    fun load(source: Quality?, total: Int, initial: Int) {
+    fun load(source: Quality?, total: Int, initial: Int, local: java.io.File?, failed: () -> Unit) {
         reset()
-        val url = source?.preview ?: return
+        val url = local?.absolutePath ?: source?.preview ?: return
         if (total <= 0) return
         duration = total
         target = initial.coerceIn(0,total-1)
@@ -60,7 +60,7 @@ class Frames(private val a: ComponentActivity, val strip: Filmstrip, val image: 
                 withContext(Dispatchers.IO) {
                     val reader = MediaMetadataRetriever()
                     try {
-                        reader.setDataSource(url,source.headers)
+                        if (local != null) reader.setDataSource(url) else reader.setDataSource(url,requireNotNull(source).headers)
                         val w = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 640
                         val h = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 360
                         fun frame(t: Int, precise: Boolean): Bitmap? = runCatching {
@@ -98,6 +98,7 @@ class Frames(private val a: ComponentActivity, val strip: Filmstrip, val image: 
                                         if (current == null && (count == 1 || t == target)) image.setImageBitmap(result)
                                         if (count == 1) channel.trySend(target)
                                     }
+                                    if (!order.hasNext() && count == 0) { failed(); return@withContext }
                                     hint.text = if (order.hasNext()) "正在建立縮圖  $count / 9"
                                         else if (count == 0) "此來源無法讀取縮圖，可用秒數剪輯。"
                                         else "拖動綠色把手調整起點和終點"
@@ -107,7 +108,7 @@ class Frames(private val a: ComponentActivity, val strip: Filmstrip, val image: 
                     } finally { reader.release() }
                 }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { hint.text = "無法讀取縮圖，可用秒數剪輯或重新偵測。" }
+            catch (_: Exception) { ensureActive(); failed() }
         }
     }
 }
