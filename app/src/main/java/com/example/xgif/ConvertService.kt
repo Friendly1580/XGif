@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.util.UUID
 
-data class TaskState(val busy: Boolean = false, val message: String = "貼上 X 連結，選擇資料夾即可開始。", val result: Uri? = null, val mime: String = "image/gif")
+data class TaskState(val busy: Boolean = false, val message: String = "貼上影片連結，選擇資料夾即可開始。", val result: Uri? = null, val mime: String = "image/gif")
 
 class ConvertService : Service() {
     companion object { val state = MutableStateFlow(TaskState()) }
@@ -42,6 +42,8 @@ class ConvertService : Service() {
                 // Only this service owns job directories; clear leftovers from a killed process.
                 cacheDir.listFiles()?.filter { it.name.startsWith("job-") }?.forEach { it.deleteRecursively() }
                 check(dir.mkdirs()) { "無法建立暫存目錄。" }
+                engineLock.lock()
+                try {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 // 轉換前嘗試更新；更新失敗時，繼續使用現有引擎。
@@ -75,22 +77,37 @@ if (!intent.getBooleanExtra("update", false)) {
                     YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
                     state.value = TaskState(message = "擷取引擎已更新，可以再次嘗試轉換。")
                 } else {
-                    val url = XLink.normalize(intent.getStringExtra("url").orEmpty())
+                    val url = SharedVideo.normalize(intent.getStringExtra("url").orEmpty())
+                    SharedVideo.checkHost(url)
                     val tree = Uri.parse(requireNotNull(intent.getStringExtra("tree")))
                     val folder = DocumentFile.fromTreeUri(applicationContext, tree)
                     check(folder != null && folder.isDirectory && folder.canWrite()) { "無法寫入資料夾，請重新選擇保存位置。" }
                     val index = intent.getIntExtra("index", 1).also { require(it in 1..4) }
                     val request = YoutubeDLRequest(url)
                     request.addOption("--no-config")
+                    request.addOption("--no-playlist")
                     request.addOption("--playlist-items", index.toString())
                     request.addOption("--socket-timeout", "20")
                     request.addOption("--retries", "3")
                     request.addOption("--fragment-retries", "3")
                     request.addOption("-o", File(dir, "clip.%(ext)s").absolutePath)
                     val videoOnly = intent.getBooleanExtra("videoOnly", false)
+                    val trim = intent.getBooleanExtra("trim", false)
+                    val lo = intent.getIntExtra("startMs", 0)
+                    val hi = intent.getIntExtra("endMs", 10000)
+                    require(lo >= 0 && hi in (lo+1)..86400000 && (videoOnly || hi-lo <= 60000))
+                    val start = SharedVideo.time(lo)
+                    val seconds = SharedVideo.time(hi-lo)
+                    val chosen = intent.getStringExtra("formatId")?.let {
+                        SharedVideo.format(it, intent.getBooleanExtra("silent",false), videoOnly)
+                    }
                     if (videoOnly) {
-                        // Prefer a complete MP4, then separate video/audio, then silent sources.
-                        request.addOption("-f", "b[ext=mp4][protocol=https]/b[ext=mp4]/bv[ext=mp4]+ba[ext=m4a]/bv[ext=mp4]")
+                        request.addOption("-f", chosen ?: "b[ext=mp4][protocol=https]/bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv[ext=mp4]/bv*+ba/b")
+                        if (trim) {
+                            request.addOption("--download-sections", "*$start-" + SharedVideo.time(hi))
+                            request.addOption("--force-keyframes-at-cuts")
+                        }
+                        request.addOption("--recode-video", "mp4")
                         request.addOption("--merge-output-format", "mp4")
                         request.addOption("--abort-on-unavailable-fragments")
                     } else {
@@ -104,10 +121,8 @@ if (!intent.getBooleanExtra("update", false)) {
                                 "每秒幀數必須介於 1–50。"
                             }
                         }
-                        val start = intent.getIntExtra("start", 0).also { require(it in 0..86400) }
-                        val seconds = intent.getIntExtra("seconds", 10).also { require(it in 1..60) }
                         request.addOption("--max-filesize", "200M")
-                        request.addOption("-f", "best[ext=mp4]/best")
+                        request.addOption("-f", chosen ?: "bv*[ext=mp4]/bv*")
                         request.addOption("--recode-video", "gif")
                         // 保留來源畫面，按指定 FPS 重新安排播放時間。
                         val filter =
@@ -152,7 +167,7 @@ if (!intent.getBooleanExtra("update", false)) {
                         check(String(header, 0, 6, Charsets.US_ASCII) in setOf("GIF89a", "GIF87a")) { "轉換結果不是有效的 GIF。" }
                     }
                     state.value = TaskState(true, "正在保存至選定資料夾…")
-                    val filename = "X_${url.substringAfterLast('/')}_${index}_${System.currentTimeMillis()}.$ext"
+                    val filename = "XGif_${index}_${System.currentTimeMillis()}.$ext"
                     val document = folder.createFile(mime, filename) ?: error("無法建立 $ext 檔案。")
                     created = document
                     val output = contentResolver.openOutputStream(document.uri, "w") ?: error("無法開啟保存位置。")
@@ -160,8 +175,9 @@ if (!intent.getBooleanExtra("update", false)) {
                     committed = true
                     state.value = TaskState(message = "已保存：$filename\n大小：${"%.1f".format(media.length() / 1048576.0)} MB", result = document.uri, mime = mime)
                 }
+                } finally { engineLock.unlock() }
             } catch (e: Exception) {
-                state.value = TaskState(message = "處理失敗：${e.message?.take(1200) ?: "未知錯誤"}\n\n請確認網絡、剩餘空間、貼文是否公開且含有影片。若 X 更新了介面，可按「更新擷取引擎」後重試。需要登入的貼文不支援。")
+                state.value = TaskState(message = "處理失敗：${e.message?.take(1200) ?: "未知錯誤"}\n\n請確認網絡、剩餘空間、貼文是否公開且含有影片。若平台更新了介面，可按「更新擷取引擎」後重試。需要登入的貼文不支援。")
             } finally {
                 if (!committed) runCatching { created?.delete() }
                 dir.deleteRecursively()

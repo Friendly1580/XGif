@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var start: EditText
     private lateinit var seconds: EditText
+    private lateinit var picker: VideoPicker
     private lateinit var width: SeekBar
     private lateinit var fps: SeekBar
     private lateinit var index: Spinner
@@ -64,13 +65,13 @@ class MainActivity : ComponentActivity() {
             view.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
             insets
         }
-        label("X → GIF", 32f)
+        label("XGif", 32f)
         AppUpdates(this).attach(root)
         label("保存完整影片，或把片段變成循環動圖。", 16f)
-        label("X 貼文連結")
-        url = edit("https://x.com/用戶/status/…", false).apply {
+        label("影片連結或分享文字")
+        url = edit("X、Bilibili、Instagram 等公開影片", false).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setText(savedInstanceState?.getString("url") ?: prefs.getString("url", ""))
+            setText(savedInstanceState?.getString("url") ?: "")
         }
         button("貼上連結") {
             val clip = getSystemService(ClipboardManager::class.java).primaryClip
@@ -82,8 +83,21 @@ class MainActivity : ComponentActivity() {
         button("選擇保存資料夾") { chooseFolder.launch(folder) }
         label("貼文中的第幾段影片")
         index = spinner(listOf("1", "2", "3", "4"), savedInstanceState?.getInt("index") ?: 0)
-        button("只下載完整影片（MP4）") { begin(false, videoOnly = true) }
-        label("保留來源音訊。以下設定只適用於 GIF。", 13f)
+        start = EditText(this)
+        seconds = EditText(this)
+        picker = VideoPicker(this, root, url, index, start, seconds)
+        fun timeField(field: EditText, title: String, value: String) {
+            label(title)
+            field.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            field.setText(value)
+            root.addView(field)
+            controls.add(field)
+        }
+        timeField(start, "起點（秒）", savedInstanceState?.getString("start") ?: "0")
+        timeField(seconds, "終點（秒）", savedInstanceState?.getString("seconds") ?: "10")
+        button("下載完整影片（MP4）") { begin(false, videoOnly = true) }
+        button("保存所選片段（MP4）") { begin(false, videoOnly = true, trim = true) }
+        label("GIF 設定 · 最長 60 秒，保留來源畫面並依 FPS 播放。", 13f)
         width = numberSlider(
         title = "GIF 寬度（像素，保留比例）",
         minimum = 100,
@@ -98,11 +112,7 @@ class MainActivity : ComponentActivity() {
         initial = savedInstanceState?.getInt("gifFpsValue", 24) ?: 24,
         unit = "FPS"
         )
-        label("起始秒數")
-        start = edit("0", true).apply { setText(savedInstanceState?.getString("start") ?: "0") }
-        label("片段長度（1–60 秒；預設取前 10 秒）")
-        seconds = edit("10", true).apply { setText(savedInstanceState?.getString("seconds") ?: "10") }
-        button("下載並轉換 GIF") { begin(false) }
+        button("將所選片段轉換為 GIF") { begin(false) }
         progress = ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
         root.addView(progress)
         status = label("", 15f).apply { setTextIsSelectable(true) }
@@ -138,26 +148,26 @@ class MainActivity : ComponentActivity() {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    private fun begin(update: Boolean, videoOnly: Boolean = false) {
+    private fun begin(update: Boolean, videoOnly: Boolean = false, trim: Boolean = false) {
         if (ConvertService.state.value.busy) return
         try {
             val intent = Intent(this, ConvertService::class.java).putExtra("update", update)
             if (!update) {
-                val normalized = XLink.normalize(url.text.toString())
+                val normalized = SharedVideo.normalize(url.text.toString())
                 val tree = folder ?: throw IllegalArgumentException("請先選擇保存資料夾。")
                 intent.putExtra("url", normalized).putExtra("tree", tree.toString())
                     .putExtra("videoOnly", videoOnly)
                     .putExtra("index", index.selectedItem.toString().toInt())
-                if (!videoOnly) {
-                    val offset = start.text.toString().toIntOrNull()
-                    val duration = seconds.text.toString().toIntOrNull()
-                    require(offset != null && offset in 0..86400) { "起始秒數必須是 0–86400 的整數。" }
-                    require(duration != null && duration in 1..60) { "片段長度必須是 1–60 秒。" }
-                    intent.putExtra("start", offset).putExtra("seconds", duration)
+                picker.selected?.let {
+                    intent.putExtra("formatId", it.id).putExtra("silent", it.silent)
+                }
+                if (!videoOnly || trim) {
+                    val (lo, hi) = picker.times()
+                    require(videoOnly || hi-lo <= 60000) { "GIF 片段最長 60 秒，請縮短選取範圍。" }
+                    intent.putExtra("trim", trim).putExtra("startMs", lo).putExtra("endMs", hi)
                         .putExtra("width", width.progress + 100)
                         .putExtra("fps", fps.progress + 1)
                 }
-                prefs.edit().putString("url", url.text.toString()).apply()
             }
             startForegroundService(intent)
         } catch (e: Exception) { status.text = e.message }
@@ -171,7 +181,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); consumeShare(intent) }
     private fun consumeShare(intent: Intent) {
         if (intent.action == Intent.ACTION_SEND) {
-            intent.getStringExtra(Intent.EXTRA_TEXT)?.let { url.setText(it) }
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let { url.setText(it) }
             intent.action = Intent.ACTION_MAIN
         }
     }
