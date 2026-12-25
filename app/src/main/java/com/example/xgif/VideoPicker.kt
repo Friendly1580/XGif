@@ -1,6 +1,16 @@
 package com.example.xgif
 
-import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.VideoSize
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
 import android.view.View
 import android.widget.*
 import androidx.activity.ComponentActivity
@@ -11,6 +21,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
+@androidx.media3.common.util.UnstableApi
 class VideoPicker(
     private val a: ComponentActivity, private val root: LinearLayout,
     private val url: EditText, private val index: Spinner,
@@ -18,7 +29,8 @@ class VideoPicker(
 ) {
     private val info = TextView(a)
     private val quality = Spinner(a)
-    private val player = VideoView(a)
+    private val player = PlayerView(a).apply { useController = false }
+    private var engine: ExoPlayer? = null
     private val preview = Button(a)
     private val range = TextView(a)
     private val strip = Filmstrip(a)
@@ -98,13 +110,13 @@ class VideoPicker(
             override fun onProgressChanged(bar: SeekBar, value: Int, user: Boolean) {
                 if (!user) return
                 showPosition(read(start)+value)
-                if (ready) {
-                    player.seekTo(cursor)
-                } else frames.seek(cursor)
+                val active = engine
+                if (active == null) frames.seek(cursor.coerceAtMost(read(end)-1))
+                else active.seekTo(value.coerceAtMost(bar.max - 1).toLong())
             }
             override fun onStopTrackingTouch(bar: SeekBar) {
                 dragging = false
-                if (resume && cursor < read(end)) play()
+                if (resume && cursor < read(end) && preview.isEnabled) play() else updateButton()
             }
         })
     }
@@ -199,7 +211,7 @@ class VideoPicker(
     private fun thumbnails() {
         val src = streams.minByOrNull { it.height }
         stage.visibility = if (src != null || local != null || picture != null) View.VISIBLE else View.GONE
-        frames.load(src,length,read(start),picture ?: local) { if (caching?.isActive != true) fallback() }
+        frames.load(src,length,if (length > 0) cursor.coerceAtMost(read(end)-1) else 0,picture ?: local) { if (caching?.isActive != true) fallback() }
     }
     private var options = emptyList<Quality>()
     private var job: Job? = null
@@ -208,7 +220,6 @@ class VideoPicker(
     private var key = ""
     private var syncing = false
     private var length = 0
-    private var ready = false
     val selected get() = options.getOrNull(quality.selectedItemPosition - 1)
 
     init {
@@ -264,16 +275,14 @@ class VideoPicker(
             } else downloadPreview()
         }
         strip.onCut = { lo,hi,t ->
-            if (player.visibility == View.VISIBLE) stop()
-            setTimes(lo,hi)
-            frames.seek(t)
+            setTimes(lo,hi,if (t == lo) lo else hi)
         }
         preview.setOnClickListener { play() }
         quality.onItemSelectedListener = listener { stop(); if (options.isNotEmpty() && caching?.isActive != true) showSource() }
         index.onItemSelectedListener = listener { detect() }
         url.doAfterTextChanged { detect() }
         start.doAfterTextChanged { syncFields() }
-        end.doAfterTextChanged { syncFields() }
+        end.doAfterTextChanged { syncFields(read(end)) }
         a.lifecycle.addObserver(object: androidx.lifecycle.DefaultLifecycleObserver {
             override fun onStop(owner: androidx.lifecycle.LifecycleOwner) { stop() }
             override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) { frames.reset(); clearCache(); cancelProbe() }
@@ -368,18 +377,20 @@ class VideoPicker(
         return lo to hi
     }
 
-    private fun setTimes(lo: Int, hi: Int) {
+    private fun setTimes(lo: Int, hi: Int, at: Int = lo) {
         syncing = true
         start.setText(SharedVideo.time(lo))
         end.setText(SharedVideo.time(hi))
         syncing = false
-        syncFields()
+        syncFields(at)
     }
 
-    private fun syncFields() {
+    private fun syncFields(at: Int = read(start)) {
         if (syncing) return
-        pause()
-        showPosition(read(start))
+        stop()
+        showPosition(at)
+        if (seek.visibility == View.VISIBLE) frames.seek(cursor.coerceAtMost(read(end)-1))
+        updateButton()
         strip.bind(length,read(start),read(end))
         strip.visibility = if (length > 0) View.VISIBLE else View.GONE
         range.text = runCatching {
@@ -391,36 +402,47 @@ class VideoPicker(
     private fun pause() {
         playing?.cancel()
         playing = null
-        if (ready) player.pause()
+        engine?.pause()
+        updateButton()
+    }
+
+    private fun updateButton() {
         preview.text = if (cursor > read(start) && cursor < read(end)) "繼續預覽" else "預覽所選片段"
     }
 
     private fun stop() {
         pause()
-        ready = false
-        player.stopPlayback()
+        val old = engine
+        engine = null
+        if (old != null) {
+            player.player = null
+            old.release()
+        }
         player.visibility = View.GONE
         still.visibility = View.VISIBLE
+        if (old != null && length > 0) frames.seek(cursor.coerceAtMost(read(end)-1))
         preview.isEnabled = true
     }
 
     private fun play() {
         if (playing != null) { pause(); return }
         val (lo,hi) = runCatching { times() }.getOrElse { return }
-        fun beginPlayback() {
+        // The clipped media timeline starts at zero. Only the UI uses original timestamps.
+        fun beginPlayback(active: ExoPlayer) {
             val from = if (cursor in lo until hi) cursor else lo
+            if (active.playbackState == Player.STATE_ENDED || active.currentPosition != (from-lo).toLong())
+                active.seekTo((from-lo).toLong())
             showPosition(from)
-            player.seekTo(from)
-            player.start()
             preview.text = "暫停預覽"
             playing = a.lifecycleScope.launch {
-                delay(100)
-                while (player.currentPosition < hi) { showPosition(player.currentPosition); delay(45) }
-                showPosition(hi)
-                pause()
+                while (engine === active) {
+                    showPosition(lo + active.currentPosition.toInt())
+                    delay(16)
+                }
             }
+            active.play()
         }
-        if (ready) { beginPlayback(); return }
+        engine?.let { beginPlayback(it); return }
         val source = stream()
         if (!localMode && !manualStream && !tried && source?.silent == true) {
             downloadPreview(autoplay = true)
@@ -439,38 +461,72 @@ class VideoPicker(
         preview.text = "正在載入預覽…"
         still.visibility = View.GONE
         player.visibility = View.VISIBLE
-        player.setOnErrorListener { _,_,_ ->
-            if (retryStream()) return@setOnErrorListener true
+        fun failed() {
+            if (retryStream()) return
             stop()
             preview.text = "預覽失敗，點此重試"
             fallback()
-            true
-        }
-        player.setOnCompletionListener { showPosition(hi); pause() }
-        player.setOnPreparedListener { media ->
-            val hasAudio = runCatching {
-                media.trackInfo.any { it.trackType == android.media.MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO }
-            }.getOrNull()
-            if (hasAudio == false && retryStream()) return@setOnPreparedListener
-            if (hasAudio != null) {
-                val kind = if (localMode) "本機預覽" else "串流預覽 · ${source?.height}p"
-                origin.text = kind + if (hasAudio) " · 含音訊" else " · 未取得音軌"
-            }
-            crop.source(media.videoWidth,media.videoHeight)
-            ready = true
-            preview.isEnabled = true
-            if (length == 0 && player.duration > 0) {
-                length = player.duration
-                thumbnails()
-                syncFields()
-            }
-            if (runCatching { times() }.getOrNull() == (lo to hi)) beginPlayback() else pause()
         }
         runCatching {
             val file = local.takeIf { localMode }
-            if (file != null) player.setVideoPath(file.absolutePath)
-            else requireNotNull(source).let { player.setVideoURI(Uri.parse(it.preview!!), it.headers) }
-        }
-            .onFailure { if (!retryStream()) { stop(); preview.text = "預覽失敗，點此重試"; fallback() } }
+            val http = DefaultHttpDataSource.Factory()
+            val uri = if (file != null) android.net.Uri.fromFile(file) else {
+                val online = requireNotNull(source)
+                http.setDefaultRequestProperties(online.headers)
+                android.net.Uri.parse(requireNotNull(online.preview))
+            }
+            val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(a,http))
+            val active = ExoPlayer.Builder(a).setMediaSourceFactory(factory).build()
+            engine = active
+            player.player = active
+            active.setSeekParameters(SeekParameters.EXACT)
+            val measuring = length == 0
+            val item = MediaItem.Builder().setUri(uri)
+            if (!measuring) item.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(lo.toLong())
+                .setEndPositionMs(hi.toLong())
+                .setStartsAtKeyFrame(false)
+                .build())
+            var prepared = false
+            active.addListener(object : Player.Listener {
+                override fun onPlayerError(error: PlaybackException) {
+                    if (active === engine) failed()
+                }
+                override fun onVideoSizeChanged(size: VideoSize) {
+                    if (active === engine && size.width > 0 && size.height > 0)
+                        crop.source(size.width,size.height)
+                }
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (active !== engine) return
+                    if (state == Player.STATE_ENDED) {
+                        showPosition(hi)
+                        pause()
+                    } else if (state == Player.STATE_READY && !prepared) {
+                        prepared = true
+                        if (measuring) {
+                            val duration = active.duration
+                            stop()
+                            if (duration !in 1L..Int.MAX_VALUE.toLong()) {
+                                hint.text = "無法取得影片長度，請重新偵測。"
+                                return
+                            }
+                            length = duration.toInt()
+                            setTimes(if (lo < length) lo else 0,minOf(length,hi))
+                            thumbnails()
+                            play()
+                            return
+                        }
+                        val hasAudio = active.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+                        if (!hasAudio && retryStream()) return
+                        val kind = if (localMode) "本機預覽" else "串流預覽 · ${source?.height}p"
+                        origin.text = kind + if (hasAudio) " · 含音訊" else " · 未取得音軌"
+                        preview.isEnabled = true
+                        if (!dragging) beginPlayback(active) else updateButton()
+                    }
+                }
+            })
+            active.setMediaItem(item.build(),if (cursor in lo until hi) (cursor-lo).toLong() else 0L)
+            active.prepare()
+        }.onFailure { failed() }
     }
 }

@@ -9,8 +9,8 @@ android {
         applicationId = "com.example.xgif"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.9"
+        versionCode = 16
+        versionName = "1.9.1"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
     val signingPath = System.getenv("XGIF_SIGNING_FILE")
@@ -32,6 +32,9 @@ android {
     packaging { jniLibs { useLegacyPackaging = true } }
 }
 dependencies {
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.media3:media3-transformer:1.5.1")
     implementation("androidx.media3:media3-effect:1.5.1")
     implementation("androidx.activity:activity-ktx:1.10.1")
