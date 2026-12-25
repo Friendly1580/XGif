@@ -65,6 +65,7 @@ class MainActivity : ComponentActivity() {
             insets
         }
         label("X → GIF", 32f)
+        AppUpdates(this).attach(root)
         label("保存完整影片，或把片段變成循環動圖。", 16f)
         label("X 貼文連結")
         url = edit("https://x.com/用戶/status/…", false).apply {
@@ -118,7 +119,6 @@ class MainActivity : ComponentActivity() {
         root.addView(open)
         button("更新擷取引擎") { begin(true) }
         label("GIF 沒有聲音。僅支援可公開存取的影片；純圖片、需要登入或受限制的貼文可能無法擷取。轉換全程在手機進行。", 13f)
-        AppUpdates(this).attach(root)
         consumeShare(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {

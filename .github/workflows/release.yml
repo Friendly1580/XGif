@@ -89,3 +89,7 @@ jobs:
             fi
           fi
           gh release create "v$version" "XGif-$version.apk" update.json --target "$GITHUB_SHA" --title "XGif $version" --generate-notes --latest
+          gh release view "v$version" --json assets --jq '.assets[].name' > published-files.txt
+          grep -Fx "XGif-$version.apk" published-files.txt
+          grep -Fx update.json published-files.txt
+          test "$(gh release view --json tagName --jq .tagName)" = "v$version"

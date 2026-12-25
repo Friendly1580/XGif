@@ -20,6 +20,7 @@ class AppUpdates(private val activity: ComponentActivity) {
     private val rootUrl = "https://github.com/Friendly1580/XGif/releases/"
     private val prefs = activity.getSharedPreferences("app_updates", 0)
     private val status = TextView(activity)
+    private val manual = Button(activity)
     private val action = Button(activity)
     private val pm = activity.packageManager
     private val installed = pm.getPackageInfo(activity.packageName, PackageManager.GET_SIGNATURES)
@@ -33,20 +34,37 @@ class AppUpdates(private val activity: ComponentActivity) {
             isChecked = prefs.getBoolean("auto", true)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("auto", checked).apply()
-                if (checked && action.isEnabled && pending == null) checkLatest()
+                if (checked && manual.isEnabled && pending == null) checkLatest()
             }
         }
+        val row = LinearLayout(activity).apply {
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            addView(TextView(activity).apply {
+                text = "XGif v" + installed.versionName
+                textSize = 16f
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(manual)
+        }
+        manual.text = "手動檢查更新"
+        manual.setOnClickListener { checkLatest() }
+        action.text = "下載並安裝新版"
+        action.setOnClickListener { pending?.let { install(it) } }
+        action.visibility = android.view.View.GONE
+        status.accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE
+        status.visibility = android.view.View.GONE
+        root.addView(row)
         root.addView(auto)
         root.addView(status)
         root.addView(action)
-        status.text = "XGif " + installed.versionName
-        action.text = "檢查 App 更新"
-        action.setOnClickListener { pending?.let { install(it) } ?: checkLatest() }
         if (auto.isChecked) checkLatest()
     }
 
     private fun checkLatest() {
-        action.isEnabled = false
+        if (!manual.isEnabled) return
+        manual.isEnabled = false
+        pending = null
+        action.visibility = android.view.View.GONE
+        status.visibility = android.view.View.VISIBLE
         status.text = "正在檢查 XGif 更新…"
         activity.lifecycleScope.launch {
             try {
@@ -74,14 +92,14 @@ class AppUpdates(private val activity: ComponentActivity) {
                 if (release.code > installed.versionCode) {
                     pending = release
                     status.text = "發現新版 XGif " + release.name + "（" + (release.size / 1048576 + 1) + " MB）"
-                    action.text = "下載並安裝新版"
+                    action.visibility = android.view.View.VISIBLE
                 } else {
                     status.text = "XGif " + installed.versionName + " 已是最新版本"
                     withContext(Dispatchers.IO) { directory.listFiles()?.filter { it.name.endsWith(".apk") }?.forEach { it.delete() } }
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { status.text = "暫時無法檢查 App 更新，可繼續使用。" }
-            finally { action.isEnabled = true }
+            finally { manual.isEnabled = true }
         }
     }
 
@@ -94,6 +112,7 @@ class AppUpdates(private val activity: ComponentActivity) {
             }.onFailure { status.text = "請在系統設定內允許 XGif 安裝未知應用程式。" }
             return
         }
+        manual.isEnabled = false
         action.isEnabled = false
         status.text = "正在下載及驗證更新…"
         activity.lifecycleScope.launch {
@@ -144,8 +163,8 @@ class AppUpdates(private val activity: ComponentActivity) {
             catch (_: Exception) {
                 status.text = "下載、簽名驗證或安裝失敗。請檢查網絡、空間及版本來源。"
                 pending = null
-                action.text = "重新檢查 App 更新"
-            } finally { action.isEnabled = true }
+                action.visibility = android.view.View.GONE
+            } finally { action.isEnabled = true; manual.isEnabled = true }
         }
     }
 
