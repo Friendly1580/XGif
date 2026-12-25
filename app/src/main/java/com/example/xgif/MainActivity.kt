@@ -215,6 +215,7 @@ class MainActivity : ComponentActivity() {
         root.addView(open)
         style(page)
         paintButton(export,true)
+        savedInstanceState?.let { picker.crop.restore(it) }
         select(savedInstanceState?.getInt("mode") ?: 0)
         consumeShare(intent)
         lifecycleScope.launch {
@@ -253,6 +254,7 @@ class MainActivity : ComponentActivity() {
                     intent.putExtra("formatId", it.id).putExtra("silent", it.silent)
                 }
                 if (!videoOnly || trim) {
+                    picker.crop.export()?.let { intent.putExtra("cropBox",it) }
                     val (lo, hi) = picker.times()
                     require(videoOnly || hi-lo <= 60000) { "GIF 片段最長 60 秒，請縮短選取範圍。" }
                     intent.putExtra("trim", trim).putExtra("startMs", lo).putExtra("endMs", hi)
@@ -277,6 +279,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     override fun onSaveInstanceState(out: Bundle) {
+        picker.crop.save(out)
         out.putInt("mode",mode)
         out.putString("url", url.text.toString()); out.putString("start", start.text.toString()); out.putString("seconds", seconds.text.toString())
         out.putInt("gifWidthValue", width.progress + 100)

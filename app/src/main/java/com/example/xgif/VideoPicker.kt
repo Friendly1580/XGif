@@ -25,10 +25,11 @@ class VideoPicker(
     private val still = ImageView(a).apply { setBackgroundColor(0xff111b29.toInt()); scaleType = ImageView.ScaleType.FIT_CENTER }
     private val hint = TextView(a)
     private val frames = Frames(a,strip,still,hint)
+    val crop = CropPanel(a)
     private val stage = FrameLayout(a)
     private val editor = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
     fun mode(full: Boolean) { stop(); editor.visibility = if (full) View.GONE else View.VISIBLE }
-    fun busy(value: Boolean) { strip.isEnabled = !value; quality.isEnabled = !value }
+    fun busy(value: Boolean) { crop.isEnabled = !value; strip.isEnabled = !value; quality.isEnabled = !value }
     private var cache: PreviewCache? = null
     private var caching: Job? = null
     private var local: java.io.File? = null
@@ -220,8 +221,21 @@ class VideoPicker(
         stage.setBackgroundColor(0xff111b29.toInt())
         stage.addView(player,FrameLayout.LayoutParams(-1,-1,android.view.Gravity.CENTER))
         stage.addView(still,-1,-1)
+        stage.addView(crop,-1,-1)
+        still.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            private var last: android.graphics.drawable.Drawable? = null
+            override fun onPreDraw(): Boolean {
+                val drawable = still.drawable
+                if (drawable != null && still.isShown && drawable !== last) {
+                    crop.source(drawable.intrinsicWidth,drawable.intrinsicHeight)
+                    last = drawable
+                }
+                return true
+            }
+        })
         stage.visibility = View.GONE
         editor.addView(stage,-1,(188*a.resources.displayMetrics.density).toInt())
+        crop.attach(editor)
         attachSeek()
         editor.addView(range)
         editor.addView(strip,-1,(64*a.resources.displayMetrics.density).toInt())
@@ -295,7 +309,7 @@ class VideoPicker(
         frames.reset()
         stage.visibility = View.GONE
         length = 0
-        if (reset) setTimes(0,10000)
+        if (reset) { crop.reset(); setTimes(0,10000) }
         syncFields()
         streams = emptyList()
         rejected.clear()
@@ -442,6 +456,7 @@ class VideoPicker(
                 val kind = if (localMode) "本機預覽" else "串流預覽 · ${source?.height}p"
                 origin.text = kind + if (hasAudio) " · 含音訊" else " · 未取得音軌"
             }
+            crop.source(media.videoWidth,media.videoHeight)
             ready = true
             preview.isEnabled = true
             if (length == 0 && player.duration > 0) {

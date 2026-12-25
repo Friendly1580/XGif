@@ -92,6 +92,7 @@ if (!intent.getBooleanExtra("update", false)) {
                     request.addOption("--fragment-retries", "3")
                     request.addOption("-o", File(dir, "clip.%(ext)s").absolutePath)
                     val videoOnly = intent.getBooleanExtra("videoOnly", false)
+                    val crop = CropBox.read(intent.getFloatArrayExtra("cropBox"))
                     val trim = intent.getBooleanExtra("trim", false)
                     val lo = intent.getIntExtra("startMs", 0)
                     val hi = intent.getIntExtra("endMs", 10000)
@@ -127,6 +128,7 @@ if (!intent.getBooleanExtra("update", false)) {
                         // 保留來源畫面，按指定 FPS 重新安排播放時間。
                         val filter =
                             "trim=start=$start:duration=$seconds," +
+                            (crop?.filter() ?: "") +
                             "settb=AVTB," +
                             "setpts=N/($fps*TB)," +
                             "scale=w='min($width,iw)':h=-1:flags=lanczos," +
@@ -154,7 +156,11 @@ if (!intent.getBooleanExtra("update", false)) {
                     }
                     val ext = if (videoOnly) "mp4" else "gif"
                     val mime = if (videoOnly) "video/mp4" else "image/gif"
-                    val media = File(dir, "clip.$ext")
+                    val original = File(dir, "clip.$ext")
+                    val media = if (videoOnly && trim && crop != null && original.isFile) {
+                        state.value = TaskState(true, "正在裁切 MP4 畫面…")
+                        cropClip(applicationContext,original,crop)
+                    } else original
                     check(media.isFile && media.length() > 32) {
                         if (videoOnly) "沒有取得完整 MP4，請確認影片序號及貼文內容。"
                         else "沒有產生 GIF，請確認影片序號及起始秒數。"
