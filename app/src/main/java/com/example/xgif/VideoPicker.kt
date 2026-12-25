@@ -49,9 +49,10 @@ class VideoPicker(
     private var resume = false
     private var cursor = 0
     private var picture: java.io.File? = null
-    private fun stream() = selected?.takeIf { it.preview != null } ?:
-        options.lastOrNull { it.preview != null && !it.silent } ?: options.lastOrNull { it.preview != null }
-
+    private var streams = emptyList<Quality>()
+    private val rejected = mutableSetOf<String>()
+    private fun stream() = PreviewSource.choose(selected,streams.filterNot { it.id in rejected })
+        ?: PreviewSource.choose(selected,streams)
     private fun showSource() {
         val online = stream()
         preview.visibility = if (localMode || online != null) View.VISIBLE else View.GONE
@@ -59,7 +60,9 @@ class VideoPicker(
             localMode && !localSound -> "本機預覽 · 未取得音軌"
             localMode -> "本機預覽 · 含音訊"
             online == null -> "此影片未提供直接串流"
-            online.silent -> "串流預覽 · 此串流不含音訊"
+            online.silent && !manualStream && !tried -> "此串流無聲，按預覽將嘗試取得音軌"
+            online.silent -> "串流預覽 · 無音軌"
+            online.id != selected?.id -> "串流預覽 · ${online.height}p（匯出畫質不變）"
             else -> "串流預覽"
         }
         cacheAction.visibility = if (localMode && online == null) View.GONE else View.VISIBLE
@@ -129,7 +132,7 @@ class VideoPicker(
         if (editor.visibility == View.VISIBLE) downloadPreview()
     }
 
-    private fun downloadPreview() {
+    private fun downloadPreview(autoplay: Boolean = false) {
         val link = sourceLink ?: return
         if (caching?.isActive == true) return
         tried = true
@@ -146,6 +149,7 @@ class VideoPicker(
         meter.isIndeterminate = true
         origin.text = "正在準備低畫質預覽…"
         if (BiliPreview.candidates(options).isNotEmpty()) thumbnails()
+        val requestedRange = runCatching { times() }.getOrNull()
         val n = sourceIndex
         caching = a.lifecycleScope.launch {
             try {
@@ -173,6 +177,9 @@ class VideoPicker(
                 showSource()
                 if (picture == null) thumbnails()
                 if (length == 0) hint.text = "預覽已快取，請按預覽讀取長度。"
+                if (autoplay && editor.visibility == View.VISIBLE &&
+                    a.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) &&
+                    requestedRange != null && runCatching { times() }.getOrNull() == requestedRange) play()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (cache === session) {
@@ -189,7 +196,7 @@ class VideoPicker(
     }
 
     private fun thumbnails() {
-        val src = options.lastOrNull { it.preview != null }
+        val src = streams.minByOrNull { it.height }
         stage.visibility = if (src != null || local != null || picture != null) View.VISIBLE else View.GONE
         frames.load(src,length,read(start),picture ?: local) { if (caching?.isActive != true) fallback() }
     }
@@ -290,6 +297,8 @@ class VideoPicker(
         length = 0
         if (reset) setTimes(0,10000)
         syncFields()
+        streams = emptyList()
+        rejected.clear()
         options = emptyList()
         quality.visibility = View.GONE
         preview.visibility = View.GONE
@@ -304,12 +313,13 @@ class VideoPicker(
                     engineLock.withLock { probe(a.applicationContext, link, n, id) }
                 }
                 length = data.duration
+                streams = data.streams
                 options = data.options
                 audio = data.audio
                 quality.adapter = ArrayAdapter(a, android.R.layout.simple_spinner_dropdown_item,
                     listOf("自動選擇畫質") + options.map { it.label })
                 quality.visibility = View.VISIBLE
-                preview.visibility = if (options.any { it.preview != null }) View.VISIBLE else View.GONE
+                preview.visibility = if (streams.isNotEmpty()) View.VISIBLE else View.GONE
                 val duration = if (length > 0) clock(length) else "長度未知"
                 info.text = data.title + "\n" + duration + " · " +
                     (if (options.isEmpty()) "僅自動畫質" else "可選 ${options.size} 種畫質") +
@@ -398,18 +408,40 @@ class VideoPicker(
         }
         if (ready) { beginPlayback(); return }
         val source = stream()
+        if (!localMode && !manualStream && !tried && source?.silent == true) {
+            downloadPreview(autoplay = true)
+            return
+        }
+        fun retryStream(): Boolean {
+            if (localMode || manualStream || source == null || !rejected.add(source.id)) return false
+            val another = streams.any { !it.silent && it.id !in rejected }
+            if (!another && tried) return false
+            stop()
+            showSource()
+            if (another) play() else downloadPreview(autoplay = true)
+            return true
+        }
         preview.isEnabled = false
         preview.text = "正在載入預覽…"
         still.visibility = View.GONE
         player.visibility = View.VISIBLE
         player.setOnErrorListener { _,_,_ ->
+            if (retryStream()) return@setOnErrorListener true
             stop()
             preview.text = "預覽失敗，點此重試"
             fallback()
             true
         }
         player.setOnCompletionListener { showPosition(hi); pause() }
-        player.setOnPreparedListener {
+        player.setOnPreparedListener { media ->
+            val hasAudio = runCatching {
+                media.trackInfo.any { it.trackType == android.media.MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO }
+            }.getOrNull()
+            if (hasAudio == false && retryStream()) return@setOnPreparedListener
+            if (hasAudio != null) {
+                val kind = if (localMode) "本機預覽" else "串流預覽 · ${source?.height}p"
+                origin.text = kind + if (hasAudio) " · 含音訊" else " · 未取得音軌"
+            }
             ready = true
             preview.isEnabled = true
             if (length == 0 && player.duration > 0) {
@@ -424,6 +456,6 @@ class VideoPicker(
             if (file != null) player.setVideoPath(file.absolutePath)
             else requireNotNull(source).let { player.setVideoURI(Uri.parse(it.preview!!), it.headers) }
         }
-            .onFailure { stop(); preview.text = "預覽失敗，點此重試"; fallback() }
+            .onFailure { if (!retryStream()) { stop(); preview.text = "預覽失敗，點此重試"; fallback() } }
     }
 }

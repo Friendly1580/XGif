@@ -13,7 +13,7 @@ data class Quality(val label: String, val id: String, val silent: Boolean, val p
                    val headers: Map<String,String>, val height: Int, val avc: Boolean) {
     override fun toString() = label
 }
-data class VideoInfo(val title: String, val duration: Int, val options: List<Quality>, val audio: Quality?)
+data class VideoInfo(val title: String, val duration: Int, val options: List<Quality>, val audio: Quality?, val streams: List<Quality>)
 
 fun probe(context: Context, link: String, index: Int, pid: String): VideoInfo {
     SharedVideo.checkHost(link)
@@ -43,7 +43,7 @@ fun probe(context: Context, link: String, index: Int, pid: String): VideoInfo {
         }.toMap()
         Quality("音訊", f.optString("format_id"), false, url, fields, 0, false)
     }.firstOrNull()
-    val options = (list.length()-1 downTo 0).mapNotNull { i ->
+    val streams = (list.length()-1 downTo 0).mapNotNull { i ->
         val f = list.optJSONObject(i) ?: return@mapNotNull null
         val id = f.optString("format_id")
         val height = f.optInt("height")
@@ -59,7 +59,8 @@ fun probe(context: Context, link: String, index: Int, pid: String): VideoInfo {
             listOf("User-Agent","Referer","Origin").mapNotNull { key ->
                 headers?.optString(key)?.takeIf { it.isNotBlank() }?.let { key to it }
             }.toMap(), height, f.optString("vcodec").startsWith("avc"))
-    }.sortedByDescending { it.avc }.sortedByDescending { it.label.endsWith("MP4") }.distinctBy { it.label }
+    }.sortedByDescending { it.avc }.sortedByDescending { it.label.endsWith("MP4") }
+    val options = streams.distinctBy { it.label }
     return VideoInfo(json.optString("title","影片").take(120),
-        (json.optDouble("duration",0.0) * 1000).toInt().coerceIn(0,86400000), options, audio)
+        (json.optDouble("duration",0.0) * 1000).toInt().coerceIn(0,86400000), options, audio, streams.filter { it.preview != null })
 }
