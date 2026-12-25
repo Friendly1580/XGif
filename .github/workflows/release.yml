@@ -43,12 +43,23 @@ jobs:
           key = base64.b64decode("".join(raw.split()), validate=True)
           pathlib.Path(os.environ["XGIF_SIGNING_FILE"]).write_bytes(key)
           PY
-          export XGIF_PASSWORD="$(printf '%s' "$XGIF_PASSWORD" | tr -d '\r\n')"
+          # Match the Windows setup's ASCII password format, ignoring transport markers.
+          password="$(python3 - <<'PY'
+          import os, re
+          value = os.environ["XGIF_PASSWORD"].strip().lstrip("\ufeff").strip()
+          if not re.fullmatch(r"[a-zA-Z0-9+/]{43}=", value):
+              raise SystemExit("Signing password has invalid encoding. Re-sync both secrets.")
+          print(value)
+          PY
+          )"
+          export XGIF_PASSWORD="$password"
+          unset password
           keytool -list -keystore "$XGIF_SIGNING_FILE" -storetype PKCS12 -storepass:env XGIF_PASSWORD -alias xgif
           unset XGIF_KEYSTORE
           chmod +x gradlew
           ./gradlew --no-daemon testReleaseUnitTest assembleRelease
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | tee "$RUNNER_TEMP/verification.txt"
+          grep -Fxi 'Signer #1 certificate SHA-256 digest: 65b35a3a68bf4fa5c9b7199667e4f61b6c8aa16666ef191889d7d3e254360752' "$RUNNER_TEMP/verification.txt"
       - name: Publish signed APK and update manifest together
         env:
           GH_TOKEN: ${{ github.token }}
