@@ -24,6 +24,10 @@ import javax.net.ssl.HttpsURLConnection
 class AppUpdates(private val activity: ComponentActivity) {
     private val rootUrl = "https://github.com/Friendly1580/XGif/releases/"
     private val prefs = activity.getSharedPreferences("app_updates", 0)
+    private val progress = ProgressBar(activity,null,android.R.attr.progressBarStyleHorizontal).apply {
+        visibility = android.view.View.GONE
+        max = 100
+    }
     private val status = TextView(activity)
     private val manual = Button(activity)
     private val action = Button(activity)
@@ -96,6 +100,7 @@ class AppUpdates(private val activity: ComponentActivity) {
         root.addView(row)
         root.addView(auto)
         root.addView(status)
+        root.addView(progress,-1,-2)
         root.addView(action)
         if (auto.isChecked) checkLatest(automatic = true)
     }
@@ -146,6 +151,8 @@ class AppUpdates(private val activity: ComponentActivity) {
     }
 
     private fun install(release: Release) {
+        (status.parent as? android.view.View)?.visibility = android.view.View.VISIBLE
+        status.post { status.requestRectangleOnScreen(android.graphics.Rect(0,0,status.width,status.height + 160)) }
         if (!pm.canRequestPackageInstalls()) {
             status.text = "請允許 XGIF 安裝應用程式，返回後再按一次更新。"
             runCatching {
@@ -156,7 +163,9 @@ class AppUpdates(private val activity: ComponentActivity) {
         }
         manual.isEnabled = false
         action.isEnabled = false
-        status.text = "正在下載及驗證更新…"
+        status.text = "正在下載 XGIF ${release.name} · 0%"
+        progress.progress = 0
+        progress.visibility = android.view.View.VISIBLE
         activity.lifecycleScope.launch {
             try {
                 val apk = withContext(Dispatchers.IO) {
@@ -169,6 +178,7 @@ class AppUpdates(private val activity: ComponentActivity) {
                                 temp.outputStream().buffered().use { out ->
                                     val buffer = ByteArray(65536)
                                     var count = 0L
+                                    var previous = -1
                                     while (true) {
                                         ensureActive()
                                         val n = input.read(buffer)
@@ -177,6 +187,18 @@ class AppUpdates(private val activity: ComponentActivity) {
                                         check(count <= release.size)
                                         digest.update(buffer, 0, n)
                                         out.write(buffer, 0, n)
+                                        val pct = (count*100/release.size).toInt()
+                                        if (pct != previous) {
+                                            previous = pct
+                                            val downloaded = count
+                                            activity.runOnUiThread {
+                                                if (!activity.isDestroyed && !manual.isEnabled) {
+                                                    progress.progress = pct
+                                                    status.text = if (pct == 100) "下載完成 100% · 正在驗證 APK 簽署…"
+                                                        else "正在下載 XGIF ${release.name} · $pct%\n" + "%.1f / %.1f MB".format(downloaded/1048576.0,release.size/1048576.0)
+                                                }
+                                            }
+                                        }
                                     }
                                     check(count == release.size)
                                 }
@@ -206,7 +228,7 @@ class AppUpdates(private val activity: ComponentActivity) {
                 status.text = "下載、簽名驗證或安裝失敗。請檢查網絡、空間及版本來源。"
                 pending = null
                 action.visibility = android.view.View.GONE
-            } finally { action.isEnabled = true; manual.isEnabled = true }
+            } finally { progress.visibility = android.view.View.GONE; action.isEnabled = true; manual.isEnabled = true }
         }
     }
 

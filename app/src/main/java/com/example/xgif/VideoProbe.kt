@@ -13,7 +13,7 @@ data class Quality(val label: String, val id: String, val silent: Boolean, val p
                    val headers: Map<String,String>, val height: Int, val avc: Boolean) {
     override fun toString() = label
 }
-data class VideoInfo(val title: String, val duration: Int, val options: List<Quality>)
+data class VideoInfo(val title: String, val duration: Int, val options: List<Quality>, val audio: Quality?)
 
 fun probe(context: Context, link: String, index: Int, pid: String): VideoInfo {
     SharedVideo.checkHost(link)
@@ -32,6 +32,17 @@ fun probe(context: Context, link: String, index: Int, pid: String): VideoInfo {
         .lineSequence().first { it.trimStart().startsWith("{") })
     require(!json.optBoolean("is_live"))
     val list = json.optJSONArray("formats") ?: org.json.JSONArray().put(json)
+    val audio = (0 until list.length()).mapNotNull { i ->
+        val f = list.optJSONObject(i) ?: return@mapNotNull null
+        val url = f.optString("url")
+        if (f.optString("vcodec") != "none" || f.optString("ext") !in listOf("m4a","mp4") ||
+            f.optBoolean("has_drm") || !BiliPreview.allowed(url)) return@mapNotNull null
+        val headers = f.optJSONObject("http_headers") ?: json.optJSONObject("http_headers")
+        val fields = listOf("User-Agent","Referer","Origin").mapNotNull { key ->
+            headers?.optString(key)?.takeIf { it.isNotBlank() }?.let { key to it }
+        }.toMap()
+        Quality("音訊", f.optString("format_id"), false, url, fields, 0, false)
+    }.firstOrNull()
     val options = (list.length()-1 downTo 0).mapNotNull { i ->
         val f = list.optJSONObject(i) ?: return@mapNotNull null
         val id = f.optString("format_id")
@@ -50,5 +61,5 @@ fun probe(context: Context, link: String, index: Int, pid: String): VideoInfo {
             }.toMap(), height, f.optString("vcodec").startsWith("avc"))
     }.sortedByDescending { it.avc }.sortedByDescending { it.label.endsWith("MP4") }.distinctBy { it.label }
     return VideoInfo(json.optString("title","影片").take(120),
-        (json.optDouble("duration",0.0) * 1000).toInt().coerceIn(0,86400000), options)
+        (json.optDouble("duration",0.0) * 1000).toInt().coerceIn(0,86400000), options, audio)
 }

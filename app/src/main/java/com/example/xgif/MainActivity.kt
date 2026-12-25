@@ -199,7 +199,7 @@ class MainActivity : ComponentActivity() {
             export.text = listOf("匯出 GIF","匯出 MP4 片段","下載完整 MP4")[n]
         }
         choices.forEachIndexed { i,b -> b.setOnClickListener { select(i) } }
-        progress = ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
+        progress = ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true; visibility = View.GONE }
         root.addView(progress)
         status = label("", 15f).apply { setTextIsSelectable(true) }
         open = Button(this).apply {
@@ -223,6 +223,9 @@ class MainActivity : ComponentActivity() {
                     controls.forEach { it.isEnabled = !state.busy }
                     picker.busy(state.busy)
                     progress.visibility = if (state.busy) View.VISIBLE else View.GONE
+                    val percent = Regex("([0-9]{1,3})%").find(state.message)?.groupValues?.get(1)?.toIntOrNull()
+                    progress.isIndeterminate = percent == null
+                    if (percent != null) progress.progress = percent
                     status.text = state.message
                     result = state.result
                     resultMime = state.mime

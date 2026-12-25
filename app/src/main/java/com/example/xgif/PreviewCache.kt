@@ -22,14 +22,14 @@ class PreviewCache(private val context: Context) {
         }
     }
 
-    suspend fun fetch(link: String, index: Int, options: List<Quality>, report: (Int)->Unit): File =
+    suspend fun fetch(link: String, index: Int, options: List<Quality>, audio: Quality?, onVideo: (File)->Unit, report: (Int)->Unit): File =
         withContext(Dispatchers.IO) {
             engineLock.withLock {
                 ensureActive()
                 check(!closed)
                 context.cacheDir.listFiles()?.filter { it.name.startsWith("preview-") &&
                     it.lastModified() < System.currentTimeMillis()-86400000L }?.forEach { it.deleteRecursively() }
-                check(dir.mkdirs() && dir.usableSpace > 220L*1024*1024) { "預覽需預留 220 MB 空間" }
+                check(dir.mkdirs() && dir.usableSpace > 390L*1024*1024) { "預覽需預留 390 MB 空間" }
                 val file = File(dir,"preview.mp4")
                 fun validate() {
                     check(file.length() in 32L..167772160L) { "empty" }
@@ -53,16 +53,46 @@ class PreviewCache(private val context: Context) {
                     }
                 }
                 val reasons = linkedSetOf<String>()
+                var backup: File? = null
+                val audioFile = File(dir,"track.m4a")
+                val sound = audio?.let { stream ->
+                    async(Dispatchers.IO) {
+                        try {
+                            BiliPreview.save(stream,audioFile) {}
+                            audioFile
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { null }
+                    }
+                }
                 for (candidate in BiliPreview.candidates(options).take(2)) {
                     try {
                         BiliPreview.save(candidate,file,report)
                         ensureActive()
                         validate()
-                        return@withLock file
+                        if (PreviewAudio.hasAudio(file)) {
+                            sound?.cancel()
+                            return@withLock file
+                        }
+                        val video = File(dir,"picture.mp4")
+                        check(file.renameTo(video))
+                        backup = video
+                        withContext(Dispatchers.Main) { onVideo(video) }
+                        report(-1)
+                        val track = sound?.await()
+                        if (track != null) {
+                            try {
+                                val merged = PreviewAudio.combine(video,track,File(dir,"combined.mp4"))
+                                audioFile.delete()
+                                return@withLock merged
+                            } catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { reasons.add("音軌合併失敗") }
+                        }
+                        break
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) { reasons.add(reason(e)); file.delete() }
                 }
                 ensureActive()
+                sound?.cancel()
                 val request = YoutubeDLRequest(link)
                 request.addOption("--no-config")
                 request.addOption("--no-playlist")
@@ -71,7 +101,8 @@ class PreviewCache(private val context: Context) {
                 request.addOption("--retries","1")
                 request.addOption("--fragment-retries","1")
                 request.addOption("--max-filesize","160M")
-                request.addOption("-f","wv*[ext=mp4][vcodec^=avc]/wv*[ext=mp4]/wv*")
+                request.addOption("-f","w[ext=mp4][vcodec^=avc]/wv[ext=mp4][vcodec^=avc]+ba[ext=m4a]/w[ext=mp4]/wv[ext=mp4]+ba/wv*+ba/wv*")
+                request.addOption("--merge-output-format","mp4")
                 request.addOption("--recode-video","mp4")
                 request.addOption("-o",File(dir,"preview.%(ext)s").absolutePath)
                 try {
@@ -83,6 +114,7 @@ class PreviewCache(private val context: Context) {
                     file
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
+                    backup?.let { return@withLock it }
                     reasons.add(reason(e))
                     error("預覽失敗：" + reasons.joinToString("、"))
                 } finally { if (closed) dir.deleteRecursively() }

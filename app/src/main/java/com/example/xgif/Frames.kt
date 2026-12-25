@@ -63,48 +63,71 @@ class Frames(private val a: ComponentActivity, val strip: Filmstrip, val image: 
                         if (local != null) reader.setDataSource(url) else reader.setDataSource(url,requireNotNull(source).headers)
                         val w = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 640
                         val h = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 360
-                        fun frame(t: Int, precise: Boolean): Bitmap? = runCatching {
-                            val edge = if (precise) 640 else 210
+                        fun frame(t: Int, precise: Boolean, decoder: MediaMetadataRetriever = reader): Bitmap? = runCatching {
+                            val edge = if (precise) 540 else 128
                             val mode = if (precise) MediaMetadataRetriever.OPTION_CLOSEST else MediaMetadataRetriever.OPTION_CLOSEST_SYNC
                             if (android.os.Build.VERSION.SDK_INT >= 27)
-                                reader.getScaledFrameAtTime(t*1000L,mode,max(2,w*edge/max(w,h)),max(2,h*edge/max(w,h)))
-                            else reader.getFrameAtTime(t*1000L,mode)?.let { raw ->
+                                decoder.getScaledFrameAtTime(t*1000L,mode,max(2,w*edge/max(w,h)),max(2,h*edge/max(w,h)))
+                            else decoder.getFrameAtTime(t*1000L,mode)?.let { raw ->
                                 Bitmap.createScaledBitmap(raw,max(2,w*edge/max(w,h)),max(2,h*edge/max(w,h)),true)
                             }
                         }.getOrNull()
-                        val order = listOf(0,4,8,2,6,1,3,5,7).iterator()
+                        val slots = listOf(0,4,8,2,6,1,3,5,7)
                         var count = 0
-                        while (isActive) {
-                            val request = channel.tryReceive().getOrNull()
-                            if (request != null || !order.hasNext()) {
-                                val t = request ?: channel.receiveCatching().getOrNull() ?: break
-                                val result = frame(t,true)
-                                withContext(Dispatchers.Main) {
-                                    if (target == t && result != null) {
-                                        exact = t
-                                        current = result
-                                        image.setImageBitmap(result)
-                                    }
+                        suspend fun thumbnail(i: Int, decoder: MediaMetadataRetriever) {
+                            ensureActive()
+                            val t = (total-1)*i/8
+                            val result = frame(t,false,decoder)
+                            withContext(Dispatchers.Main) {
+                                if (result != null) {
+                                    count++
+                                    strip.frames[i] = result
+                                    strip.invalidate()
+                                    if (current == null && (count == 1 || t == target)) image.setImageBitmap(result)
                                 }
-                            } else {
-                                val i = order.next()
-                                val t = withContext(Dispatchers.Main) { position(i) }
-                                val result = frame(t,false)
-                                withContext(Dispatchers.Main) {
-                                    if (result != null) {
-                                        count++
-                                        strip.frames[i] = result
-                                        strip.invalidate()
-                                        if (current == null && (count == 1 || t == target)) image.setImageBitmap(result)
-                                        if (count == 1) channel.trySend(target)
-                                    }
-                                    if (!order.hasNext() && count == 0) { failed(); return@withContext }
-                                    hint.text = if (order.hasNext()) "正在建立縮圖  $count / 9"
-                                        else if (count == 0) "此來源無法讀取縮圖，可用秒數剪輯。"
-                                        else "拖動綠色把手調整起點和終點"
+                                hint.text = "正在建立縮圖  $count / 9"
+                            }
+                        }
+                        val recent = android.util.LruCache<Int,Bitmap>(6)
+                        suspend fun render(t: Int) {
+                            val result = recent.get(t) ?: frame(t,true)?.also { recent.put(t,it) }
+                            withContext(Dispatchers.Main) {
+                                if (target == t && result != null) {
+                                    exact = t
+                                    current = result
+                                    image.setImageBitmap(result)
                                 }
                             }
                         }
+                        suspend fun fill(indices: List<Int>) {
+                            for (i in indices) {
+                                channel.tryReceive().getOrNull()?.let { render(it) }
+                                thumbnail(i,reader)
+                            }
+                        }
+                        if (local == null) fill(slots) else coroutineScope {
+                            val other = launch {
+                                val second = MediaMetadataRetriever()
+                                try {
+                                    second.setDataSource(local.absolutePath)
+                                    for (i in listOf(4,2,1,5)) thumbnail(i,second)
+                                } catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { /* retry missing slots below */ }
+                                finally { second.release() }
+                            }
+                            fill(listOf(0,8,6,3,7))
+                            other.join()
+                            val missing = withContext(Dispatchers.Main) { slots.filter { strip.frames[it] == null } }
+                            if (missing.size in 1..8) fill(missing)
+                        }
+                        withContext(Dispatchers.Main) {
+                            if (count == 0) failed()
+                            else {
+                                hint.text = "拖動綠色把手調整起點和終點"
+                                if (exact != target) channel.trySend(target)
+                            }
+                        }
+                        if (count > 0) for (t in channel) render(t)
                     } finally { reader.release() }
                 }
             } catch (e: CancellationException) { throw e }

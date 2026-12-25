@@ -37,19 +37,93 @@ class VideoPicker(
     private var tried = false
     private val cacheAction = Button(a)
 
+    private var audio: Quality? = null
+    private var localMode = false
+    private var localSound = false
+    private var manualStream = false
+    private val origin = TextView(a)
+    private val meter = ProgressBar(a,null,android.R.attr.progressBarStyleHorizontal).apply { visibility = View.GONE }
+    private val position = TextView(a)
+    private val seek = SeekBar(a).apply { contentDescription = "片段播放位置" }
+    private var dragging = false
+    private var resume = false
+    private var cursor = 0
+    private var picture: java.io.File? = null
+    private fun stream() = selected?.takeIf { it.preview != null } ?:
+        options.lastOrNull { it.preview != null && !it.silent } ?: options.lastOrNull { it.preview != null }
+
+    private fun showSource() {
+        val online = stream()
+        preview.visibility = if (localMode || online != null) View.VISIBLE else View.GONE
+        origin.text = when {
+            localMode && !localSound -> "本機預覽 · 未取得音軌"
+            localMode -> "本機預覽 · 含音訊"
+            online == null -> "此影片未提供直接串流"
+            online.silent -> "串流預覽 · 此串流不含音訊"
+            else -> "串流預覽"
+        }
+        cacheAction.visibility = if (localMode && online == null) View.GONE else View.VISIBLE
+        cacheAction.text = when {
+            localMode -> "切換至串流預覽"
+            local != null -> "切換至本機預覽"
+            else -> "使用本機預覽"
+        }
+    }
+
+    private fun showPosition(ms: Int) {
+        val bounds = runCatching { times() }.getOrNull()
+        seek.visibility = if (bounds == null || length <= 0) View.GONE else View.VISIBLE
+        position.text = ""
+        if (bounds == null || length <= 0) return
+        val (lo,hi) = bounds
+        cursor = ms.coerceIn(lo,hi)
+        seek.max = hi-lo
+        if (!dragging) seek.progress = cursor-lo
+        position.text = clock(cursor-lo) + " / " + clock(hi-lo) + "  ·  原片 " + clock(cursor)
+    }
+
+    private fun attachSeek() {
+        editor.addView(position)
+        editor.addView(seek)
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(bar: SeekBar) {
+                dragging = true
+                resume = playing != null
+                pause()
+            }
+            override fun onProgressChanged(bar: SeekBar, value: Int, user: Boolean) {
+                if (!user) return
+                showPosition(read(start)+value)
+                if (ready) {
+                    player.seekTo(cursor)
+                } else frames.seek(cursor)
+            }
+            override fun onStopTrackingTouch(bar: SeekBar) {
+                dragging = false
+                if (resume && cursor < read(end)) play()
+            }
+        })
+    }
+
     private fun clearCache() {
         caching?.cancel()
         caching = null
         cache?.close()
         cache = null
         local = null
+        picture = null
+        localMode = false
+        manualStream = false
+        meter.visibility = View.GONE
+        origin.text = ""
         tried = false
         cacheAction.visibility = View.GONE
     }
 
     private fun fallback() {
+        if (manualStream) { origin.text = "串流無法預覽，請切換至本機預覽"; return }
         if (tried) {
-            if (local != null) hint.text = "此預覽檔無法解碼，請重新偵測或用秒數剪輯。"
+            if (picture != null || local != null) hint.text = "此預覽檔無法解碼，請重新偵測或用秒數剪輯。"
             return
         }
         if (editor.visibility == View.VISIBLE) downloadPreview()
@@ -68,28 +142,44 @@ class VideoPicker(
         preview.visibility = View.GONE
         cacheAction.visibility = View.VISIBLE
         cacheAction.text = "取消快取"
-        hint.text = "正在準備低畫質預覽…"
+        meter.visibility = View.VISIBLE
+        meter.isIndeterminate = true
+        origin.text = "正在準備低畫質預覽…"
+        if (BiliPreview.candidates(options).isNotEmpty()) thumbnails()
         val n = sourceIndex
         caching = a.lifecycleScope.launch {
             try {
-                val file = session.fetch(link,n,options) { value ->
+                val file = session.fetch(link,n,options,audio,{ early ->
+                    if (cache === session) {
+                        picture = early
+                        thumbnails()
+                    }
+                }) { value ->
                     hint.post {
-                        if (cache === session && local == null)
-                            hint.text = "正在快取預覽：$value%"
+                        if (cache === session && local == null) {
+                            meter.isIndeterminate = value < 0
+                            if (value >= 0) meter.progress = value
+                            origin.text = if (value < 0) "正在合併音軌…" else "正在快取預覽：$value%"
+                        }
                     }
                 }
                 ensureActive()
                 if (cache !== session) return@launch
+                localSound = withContext(Dispatchers.IO) { runCatching { PreviewAudio.hasAudio(file) }.getOrDefault(false) }
                 local = file
-                cacheAction.visibility = View.GONE
-                preview.visibility = View.VISIBLE
-                thumbnails()
+                localMode = true
+                manualStream = false
+                meter.visibility = View.GONE
+                showSource()
+                if (picture == null) thumbnails()
                 if (length == 0) hint.text = "預覽已快取，請按預覽讀取長度。"
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (cache === session) {
                     cache = null
                     session.close()
+                    meter.visibility = View.GONE
+                    showSource()
                     cacheAction.text = "重試本機預覽"
                     hint.text = if (e.message?.startsWith("預覽") == true) e.message
                         else "快取失敗，請檢查網絡或更新擷取引擎。仍可用秒數剪輯。"
@@ -100,8 +190,8 @@ class VideoPicker(
 
     private fun thumbnails() {
         val src = options.lastOrNull { it.preview != null }
-        stage.visibility = if (src != null || local != null) View.VISIBLE else View.GONE
-        frames.load(src,length,read(start),local) { fallback() }
+        stage.visibility = if (src != null || local != null || picture != null) View.VISIBLE else View.GONE
+        frames.load(src,length,read(start),picture ?: local) { if (caching?.isActive != true) fallback() }
     }
     private var options = emptyList<Quality>()
     private var job: Job? = null
@@ -125,18 +215,31 @@ class VideoPicker(
         stage.addView(still,-1,-1)
         stage.visibility = View.GONE
         editor.addView(stage,-1,(188*a.resources.displayMetrics.density).toInt())
+        attachSeek()
         editor.addView(range)
         editor.addView(strip,-1,(64*a.resources.displayMetrics.density).toInt())
         editor.addView(hint)
+        editor.addView(origin)
+        editor.addView(meter)
         editor.addView(preview)
         editor.addView(cacheAction)
         cacheAction.setOnClickListener {
             if (caching?.isActive == true) {
+                frames.reset()
                 clearCache()
                 tried = true
+                manualStream = true
+                showSource()
+                thumbnails()
                 hint.text = "已取消快取。"
                 cacheAction.visibility = View.VISIBLE
                 cacheAction.text = "重試本機預覽"
+            } else if (local != null) {
+                stop()
+                localMode = !localMode
+                manualStream = !localMode
+                showSource()
+                frames.seek(cursor)
             } else downloadPreview()
         }
         strip.onCut = { lo,hi,t ->
@@ -145,7 +248,7 @@ class VideoPicker(
             frames.seek(t)
         }
         preview.setOnClickListener { play() }
-        quality.onItemSelectedListener = listener { stop() }
+        quality.onItemSelectedListener = listener { stop(); if (options.isNotEmpty() && caching?.isActive != true) showSource() }
         index.onItemSelectedListener = listener { detect() }
         url.doAfterTextChanged { detect() }
         start.doAfterTextChanged { syncFields() }
@@ -202,6 +305,7 @@ class VideoPicker(
                 }
                 length = data.duration
                 options = data.options
+                audio = data.audio
                 quality.adapter = ArrayAdapter(a, android.R.layout.simple_spinner_dropdown_item,
                     listOf("自動選擇畫質") + options.map { it.label })
                 quality.visibility = View.VISIBLE
@@ -213,7 +317,7 @@ class VideoPicker(
                 if (length > 0 && (read(end) > length || read(start) >= length))
                     setTimes(read(start).takeIf { it in 0 until length } ?: 0,length)
                 syncFields()
-                cacheAction.text = "使用本機預覽"
+                showSource()
                 cacheAction.visibility = View.VISIBLE
                 if (BiliPreview.candidates(options).isNotEmpty() && editor.visibility == View.VISIBLE) {
                     downloadPreview()
@@ -251,6 +355,7 @@ class VideoPicker(
     private fun syncFields() {
         if (syncing) return
         pause()
+        showPosition(read(start))
         strip.bind(length,read(start),read(end))
         strip.visibility = if (length > 0) View.VISIBLE else View.GONE
         range.text = runCatching {
@@ -263,7 +368,7 @@ class VideoPicker(
         playing?.cancel()
         playing = null
         if (ready) player.pause()
-        preview.text = "預覽所選片段"
+        preview.text = if (cursor > read(start) && cursor < read(end)) "繼續預覽" else "預覽所選片段"
     }
 
     private fun stop() {
@@ -279,18 +384,20 @@ class VideoPicker(
         if (playing != null) { pause(); return }
         val (lo,hi) = runCatching { times() }.getOrElse { return }
         fun beginPlayback() {
-            player.seekTo(lo)
+            val from = if (cursor in lo until hi) cursor else lo
+            showPosition(from)
+            player.seekTo(from)
             player.start()
             preview.text = "暫停預覽"
             playing = a.lifecycleScope.launch {
                 delay(100)
-                while (player.currentPosition < hi) delay(40)
+                while (player.currentPosition < hi) { showPosition(player.currentPosition); delay(45) }
+                showPosition(hi)
                 pause()
             }
         }
         if (ready) { beginPlayback(); return }
-        val source = selected?.takeIf { it.preview != null } ?:
-            options.lastOrNull { it.preview != null && !it.silent } ?: options.lastOrNull { it.preview != null }
+        val source = stream()
         preview.isEnabled = false
         preview.text = "正在載入預覽…"
         still.visibility = View.GONE
@@ -301,7 +408,7 @@ class VideoPicker(
             fallback()
             true
         }
-        player.setOnCompletionListener { pause() }
+        player.setOnCompletionListener { showPosition(hi); pause() }
         player.setOnPreparedListener {
             ready = true
             preview.isEnabled = true
@@ -313,7 +420,7 @@ class VideoPicker(
             if (runCatching { times() }.getOrNull() == (lo to hi)) beginPlayback() else pause()
         }
         runCatching {
-            val file = local
+            val file = local.takeIf { localMode }
             if (file != null) player.setVideoPath(file.absolutePath)
             else requireNotNull(source).let { player.setVideoURI(Uri.parse(it.preview!!), it.headers) }
         }
