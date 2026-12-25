@@ -106,7 +106,7 @@ class MainActivity : ComponentActivity() {
         fun flex() = LinearLayout.LayoutParams(0,-2,1f)
         val head = row()
         head.addView(TextView(this).apply {
-            text = "XGif"; textSize = 31f; setTextColor(0xff12243b.toInt()); setTypeface(null,1)
+            text = "XGIF"; textSize = 31f; setTextColor(0xff12243b.toInt()); setTypeface(null,1)
             setPadding(dp(4),0,0,dp(10))
         },flex())
         val gear = Button(this).apply { text = "設定與更新" }
@@ -264,7 +264,7 @@ class MainActivity : ComponentActivity() {
         folderText.text = folder?.let {
             val name = runCatching { DocumentFile.fromTreeUri(this, it)?.name }.getOrNull()
             "${name ?: "已選擇的資料夾"}\n${Uri.decode(it.lastPathSegment.orEmpty())}"
-        } ?: "尚未選擇。建議在 Download 中建立 XGif 子資料夾。"
+        } ?: "尚未選擇。建議在 Download 中建立 XGIF 子資料夾。"
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); consumeShare(intent) }
     private fun consumeShare(intent: Intent) {

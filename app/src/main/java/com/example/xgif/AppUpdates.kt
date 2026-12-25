@@ -51,7 +51,7 @@ class AppUpdates(private val activity: ComponentActivity) {
                     return
                 }
                 dialog = AlertDialog.Builder(activity)
-                    .setTitle("發現新版 XGif v${release.name}")
+                    .setTitle("發現新版 XGIF v${release.name}")
                     .setMessage("目前版本：v${installed.versionName}\n下載大小：約 ${(release.size + 1048575) / 1048576} MB\n\n要現在下載並安裝嗎？")
                     .setPositiveButton("立即更新") { _, _ ->
                         if (pending === release && action.isEnabled) install(release)
@@ -81,7 +81,7 @@ class AppUpdates(private val activity: ComponentActivity) {
         val row = LinearLayout(activity).apply {
             gravity = android.view.Gravity.CENTER_VERTICAL
             addView(TextView(activity).apply {
-                text = "XGif v" + installed.versionName
+                text = "XGIF v" + installed.versionName
                 textSize = 16f
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(manual)
@@ -106,7 +106,7 @@ class AppUpdates(private val activity: ComponentActivity) {
         pending = null
         action.visibility = android.view.View.GONE
         status.visibility = android.view.View.VISIBLE
-        status.text = "正在檢查 XGif 更新…"
+        status.text = "正在檢查 XGIF 更新…"
         activity.lifecycleScope.launch {
             try {
                 val release = withContext(Dispatchers.IO) {
@@ -132,11 +132,11 @@ class AppUpdates(private val activity: ComponentActivity) {
                 }
                 if (release.code > installed.versionCode) {
                     pending = release
-                    status.text = "發現新版 XGif " + release.name + "（" + ((release.size + 1048575) / 1048576) + " MB）"
+                    status.text = "發現新版 XGIF " + release.name + "（" + ((release.size + 1048575) / 1048576) + " MB）"
                     action.visibility = android.view.View.VISIBLE
                     if (automatic) promptWhenVisible(release)
                 } else {
-                    status.text = "XGif " + installed.versionName + " 已是最新版本"
+                    status.text = "XGIF " + installed.versionName + " 已是最新版本"
                     withContext(Dispatchers.IO) { directory.listFiles()?.filter { it.name.endsWith(".apk") }?.forEach { it.delete() } }
                 }
             } catch (e: CancellationException) { throw e }
@@ -147,11 +147,11 @@ class AppUpdates(private val activity: ComponentActivity) {
 
     private fun install(release: Release) {
         if (!pm.canRequestPackageInstalls()) {
-            status.text = "請允許 XGif 安裝應用程式，返回後再按一次更新。"
+            status.text = "請允許 XGIF 安裝應用程式，返回後再按一次更新。"
             runCatching {
                 activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + activity.packageName)))
-            }.onFailure { status.text = "請在系統設定內允許 XGif 安裝未知應用程式。" }
+            }.onFailure { status.text = "請在系統設定內允許 XGIF 安裝未知應用程式。" }
             return
         }
         manual.isEnabled = false

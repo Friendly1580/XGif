@@ -29,7 +29,7 @@ class ConvertService : Service() {
         manager.createNotificationChannel(NotificationChannel("conversion", "影片下載與 GIF 轉換", NotificationManager.IMPORTANCE_LOW))
         val pending = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         startForeground(1, Notification.Builder(this, "conversion")
-            .setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle("X → GIF")
+            .setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle("XGIF")
             .setContentText("正在處理，完成後請回到 App 查看結果。")
             .setContentIntent(pending).setOngoing(true).build())
         state.value = TaskState(true, "正在初始化引擎…")
