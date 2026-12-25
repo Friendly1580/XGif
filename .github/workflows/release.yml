@@ -44,7 +44,7 @@ jobs:
           pathlib.Path(os.environ["XGIF_SIGNING_FILE"]).write_bytes(key)
           PY
           export XGIF_PASSWORD="$(printf '%s' "$XGIF_PASSWORD" | tr -d '\r\n')"
-          keytool -list -keystore "$XGIF_SIGNING_FILE" -storetype PKCS12 -storepass:env XGIF_PASSWORD -alias xgif >/dev/null
+          keytool -list -keystore "$XGIF_SIGNING_FILE" -storetype PKCS12 -storepass:env XGIF_PASSWORD -alias xgif
           unset XGIF_KEYSTORE
           chmod +x gradlew
           ./gradlew --no-daemon testReleaseUnitTest assembleRelease
