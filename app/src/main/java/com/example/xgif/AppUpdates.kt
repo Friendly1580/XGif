@@ -1,6 +1,11 @@
 package com.example.xgif
 
+import android.app.AlertDialog
 import android.content.Intent
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
@@ -28,13 +33,49 @@ class AppUpdates(private val activity: ComponentActivity) {
     private data class Release(val code: Int, val name: String, val hash: String, val size: Long)
     private var pending: Release? = null
 
+    // Keep "Later" across rotations, but allow a new prompt on the next launch.
+    class PromptState : ViewModel() {
+        var deferredCode: Int? = null
+    }
+    private val promptState = ViewModelProvider(activity)[PromptState::class.java]
+
+    private fun promptWhenVisible(release: Release) {
+        activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
+            private var dialog: AlertDialog? = null
+
+            override fun onResume(owner: LifecycleOwner) {
+                if (dialog != null) return
+                if (activity.isFinishing || activity.isDestroyed || pending !== release ||
+                    !prefs.getBoolean("auto", true) || promptState.deferredCode == release.code) {
+                    owner.lifecycle.removeObserver(this)
+                    return
+                }
+                dialog = AlertDialog.Builder(activity)
+                    .setTitle("發現新版 XGif v${release.name}")
+                    .setMessage("目前版本：v${installed.versionName}\n下載大小：約 ${(release.size + 1048575) / 1048576} MB\n\n要現在下載並安裝嗎？")
+                    .setPositiveButton("立即更新") { _, _ ->
+                        if (pending === release && action.isEnabled) install(release)
+                    }
+                    .setNegativeButton("稍後再說") { _, _ -> promptState.deferredCode = release.code }
+                    .setOnCancelListener { promptState.deferredCode = release.code }
+                    .setOnDismissListener { owner.lifecycle.removeObserver(this) }
+                    .show()
+            }
+
+            override fun onDestroy(owner: LifecycleOwner) {
+                dialog?.dismiss()
+                dialog = null
+            }
+        })
+    }
+
     fun attach(root: LinearLayout) {
         val auto = CheckBox(activity).apply {
             text = "啟動時自動檢查 App 更新"
             isChecked = prefs.getBoolean("auto", true)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("auto", checked).apply()
-                if (checked && manual.isEnabled && pending == null) checkLatest()
+                if (checked && manual.isEnabled && pending == null) checkLatest(automatic = true)
             }
         }
         val row = LinearLayout(activity).apply {
@@ -56,10 +97,10 @@ class AppUpdates(private val activity: ComponentActivity) {
         root.addView(auto)
         root.addView(status)
         root.addView(action)
-        if (auto.isChecked) checkLatest()
+        if (auto.isChecked) checkLatest(automatic = true)
     }
 
-    private fun checkLatest() {
+    private fun checkLatest(automatic: Boolean = false) {
         if (!manual.isEnabled) return
         manual.isEnabled = false
         pending = null
@@ -91,8 +132,9 @@ class AppUpdates(private val activity: ComponentActivity) {
                 }
                 if (release.code > installed.versionCode) {
                     pending = release
-                    status.text = "發現新版 XGif " + release.name + "（" + (release.size / 1048576 + 1) + " MB）"
+                    status.text = "發現新版 XGif " + release.name + "（" + ((release.size + 1048575) / 1048576) + " MB）"
                     action.visibility = android.view.View.VISIBLE
+                    if (automatic) promptWhenVisible(release)
                 } else {
                     status.text = "XGif " + installed.versionName + " 已是最新版本"
                     withContext(Dispatchers.IO) { directory.listFiles()?.filter { it.name.endsWith(".apk") }?.forEach { it.delete() } }
