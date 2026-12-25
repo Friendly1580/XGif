@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.util.UUID
 
-data class TaskState(val busy: Boolean = false, val message: String = "貼上 X 連結，選擇資料夾即可開始。", val result: Uri? = null)
+data class TaskState(val busy: Boolean = false, val message: String = "貼上 X 連結，選擇資料夾即可開始。", val result: Uri? = null, val mime: String = "image/gif")
 
 class ConvertService : Service() {
     companion object { val state = MutableStateFlow(TaskState()) }
@@ -26,7 +26,7 @@ class ConvertService : Service() {
         if (intent == null) { stopSelf(); return START_NOT_STICKY }
         if (state.value.busy) return START_NOT_STICKY
         val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel("conversion", "GIF 轉換", NotificationManager.IMPORTANCE_LOW))
+        manager.createNotificationChannel(NotificationChannel("conversion", "影片下載與 GIF 轉換", NotificationManager.IMPORTANCE_LOW))
         val pending = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         startForeground(1, Notification.Builder(this, "conversion")
             .setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle("X → GIF")
@@ -66,7 +66,7 @@ if (!intent.getBooleanExtra("update", false)) {
     } catch (e: Exception) {
         state.value = TaskState(
             true,
-            "引擎更新失敗，繼續使用現有版本轉換…"
+            "引擎更新失敗，繼續使用現有版本處理…"
         )
     }
 }
@@ -79,18 +79,6 @@ if (!intent.getBooleanExtra("update", false)) {
                     val tree = Uri.parse(requireNotNull(intent.getStringExtra("tree")))
                     val folder = DocumentFile.fromTreeUri(applicationContext, tree)
                     check(folder != null && folder.isDirectory && folder.canWrite()) { "無法寫入資料夾，請重新選擇保存位置。" }
-                    val width = intent.getIntExtra("width", 480).also {
-                        require(it in 100..720) {
-                            "GIF 寬度必須介於 100–720 像素。"
-                        }
-                    }
-                    val fps = intent.getIntExtra("fps", 24).also {
-                        require(it in 1..50) {
-                            "每秒幀數必須介於 1–50。"
-                        }
-                    }
-                    val start = intent.getIntExtra("start", 0).also { require(it in 0..86400) }
-                    val seconds = intent.getIntExtra("seconds", 10).also { require(it in 1..60) }
                     val index = intent.getIntExtra("index", 1).also { require(it in 1..4) }
                     val request = YoutubeDLRequest(url)
                     request.addOption("--no-config")
@@ -98,47 +86,79 @@ if (!intent.getBooleanExtra("update", false)) {
                     request.addOption("--socket-timeout", "20")
                     request.addOption("--retries", "3")
                     request.addOption("--fragment-retries", "3")
-                    request.addOption("--max-filesize", "200M")
-                    request.addOption("-f", "best[ext=mp4]/best")
                     request.addOption("-o", File(dir, "clip.%(ext)s").absolutePath)
-                    request.addOption("--recode-video", "gif")
-                    // 保留來源畫面，按指定 FPS 重新安排播放時間。
-                    val filter =
-                        "trim=start=$start:duration=$seconds," +
-                        "settb=AVTB," +
-                        "setpts=N/($fps*TB)," +
-                        "scale=w='min($width,iw)':h=-1:flags=lanczos," +
-                        "split[a][b];" +
-                        "[a]palettegen=stats_mode=diff[p];" +
-                        "[b][p]paletteuse=dither=sierra2_4a[out]"
+                    val videoOnly = intent.getBooleanExtra("videoOnly", false)
+                    if (videoOnly) {
+                        // Prefer a complete MP4, then separate video/audio, then silent sources.
+                        request.addOption("-f", "b[ext=mp4][protocol=https]/b[ext=mp4]/bv[ext=mp4]+ba[ext=m4a]/bv[ext=mp4]")
+                        request.addOption("--merge-output-format", "mp4")
+                        request.addOption("--abort-on-unavailable-fragments")
+                    } else {
+                        val width = intent.getIntExtra("width", 480).also {
+                            require(it in 100..720) {
+                                "GIF 寬度必須介於 100–720 像素。"
+                            }
+                        }
+                        val fps = intent.getIntExtra("fps", 24).also {
+                            require(it in 1..50) {
+                                "每秒幀數必須介於 1–50。"
+                            }
+                        }
+                        val start = intent.getIntExtra("start", 0).also { require(it in 0..86400) }
+                        val seconds = intent.getIntExtra("seconds", 10).also { require(it in 1..60) }
+                        request.addOption("--max-filesize", "200M")
+                        request.addOption("-f", "best[ext=mp4]/best")
+                        request.addOption("--recode-video", "gif")
+                        // 保留來源畫面，按指定 FPS 重新安排播放時間。
+                        val filter =
+                            "trim=start=$start:duration=$seconds," +
+                            "settb=AVTB," +
+                            "setpts=N/($fps*TB)," +
+                            "scale=w='min($width,iw)':h=-1:flags=lanczos," +
+                            "split[a][b];" +
+                            "[a]palettegen=stats_mode=diff[p];" +
+                            "[b][p]paletteuse=dither=sierra2_4a[out]"
 
-                    // GIF 的延遲單位為 1/100 秒，設定最後一幀的停留時間。
-                    val lastFrameDelay = (100.0 / fps).toInt().coerceAtLeast(1)
-                    
-                    request.addOption(
-                        "--postprocessor-args",
-                        "VideoConvertor+ffmpeg_o:-filter_complex \"$filter\" " +
-                            "-map -0 -map [out] -an -fps_mode passthrough " +
-                           "-final_delay $lastFrameDelay -loop 0"
-                    )
+                        // GIF 的延遲單位為 1/100 秒，設定最後一幀的停留時間。
+                        val lastFrameDelay = (100.0 / fps).toInt().coerceAtLeast(1)
+
+                        request.addOption(
+                            "--postprocessor-args",
+                            "VideoConvertor+ffmpeg_o:-filter_complex \"$filter\" " +
+                                "-map -0 -map [out] -an -fps_mode passthrough " +
+                               "-final_delay $lastFrameDelay -loop 0"
+                        )
+                    }
                     state.value = TaskState(true, "正在解析及下載第 $index 段影片…")
                     processId = UUID.randomUUID().toString()
                     YoutubeDL.getInstance().execute(request, processId, false) { progress, _, line ->
-                        val msg = if (line.contains("VideoConvertor") || progress >= 100) "正在轉換 GIF，請稍候…"
+                        val msg = if (videoOnly && progress >= 100) "正在整理 MP4 影片…"
+                            else if (!videoOnly && (line.contains("VideoConvertor") || progress >= 100)) "正在轉換 GIF，請稍候…"
                             else if (progress >= 0) "正在下載影片：${progress.toInt().coerceIn(0,100)}%" else "正在解析影片…"
                         state.value = TaskState(true, msg)
                     }
-                    val gif = File(dir, "clip.gif")
-                    check(gif.exists() && gif.length() > 32) { "沒有產生 GIF。請確認貼文包含影片，且起始秒數未超過影片長度。" }
-                    val header = gif.inputStream().use { stream -> ByteArray(6).also { check(stream.read(it) == 6) } }.toString(Charsets.US_ASCII)
-                    check(header == "GIF89a" || header == "GIF87a") { "轉換結果不是有效的 GIF。" }
+                    val ext = if (videoOnly) "mp4" else "gif"
+                    val mime = if (videoOnly) "video/mp4" else "image/gif"
+                    val media = File(dir, "clip.$ext")
+                    check(media.isFile && media.length() > 32) {
+                        if (videoOnly) "沒有取得完整 MP4，請確認影片序號及貼文內容。"
+                        else "沒有產生 GIF，請確認影片序號及起始秒數。"
+                    }
+                    val header = ByteArray(12)
+                    java.io.DataInputStream(media.inputStream()).use { it.readFully(header) }
+                    if (videoOnly) {
+                        check(String(header, 4, 4, Charsets.US_ASCII) == "ftyp") { "下載結果不是有效的 MP4。" }
+                    } else {
+                        check(String(header, 0, 6, Charsets.US_ASCII) in setOf("GIF89a", "GIF87a")) { "轉換結果不是有效的 GIF。" }
+                    }
                     state.value = TaskState(true, "正在保存至選定資料夾…")
-                    val filename = "X_${url.substringAfterLast('/')}_${System.currentTimeMillis()}.gif"
-                    created = folder.createFile("image/gif", filename) ?: error("無法建立 GIF 檔案。")
-                    val output = contentResolver.openOutputStream(created!!.uri, "w") ?: error("無法開啟保存位置。")
-                    output.use { out -> gif.inputStream().use { it.copyTo(out) } }
+                    val filename = "X_${url.substringAfterLast('/')}_${index}_${System.currentTimeMillis()}.$ext"
+                    val document = folder.createFile(mime, filename) ?: error("無法建立 $ext 檔案。")
+                    created = document
+                    val output = contentResolver.openOutputStream(document.uri, "w") ?: error("無法開啟保存位置。")
+                    output.use { out -> media.inputStream().use { check(it.copyTo(out) == media.length()) { "檔案未完整寫入。" } } }
                     committed = true
-                    state.value = TaskState(message = "已保存：$filename\n大小：${"%.1f".format(gif.length() / 1048576.0)} MB", result = created!!.uri)
+                    state.value = TaskState(message = "已保存：$filename\n大小：${"%.1f".format(media.length() / 1048576.0)} MB", result = document.uri, mime = mime)
                 }
             } catch (e: Exception) {
                 state.value = TaskState(message = "處理失敗：${e.message?.take(1200) ?: "未知錯誤"}\n\n請確認網絡、剩餘空間、貼文是否公開且含有影片。若 X 更新了介面，可按「更新擷取引擎」後重試。需要登入的貼文不支援。")

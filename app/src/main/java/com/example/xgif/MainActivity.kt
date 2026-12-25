@@ -32,6 +32,7 @@ class MainActivity : ComponentActivity() {
     private val controls = mutableListOf<View>()
     private var folder: Uri? = null
     private var result: Uri? = null
+    private var resultMime = "image/gif"
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
     private val chooseFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -64,7 +65,7 @@ class MainActivity : ComponentActivity() {
             insets
         }
         label("X → GIF", 32f)
-        label("把喜歡的片段，變成循環動圖。", 16f)
+        label("保存完整影片，或把片段變成循環動圖。", 16f)
         label("X 貼文連結")
         url = edit("https://x.com/用戶/status/…", false).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -78,6 +79,10 @@ class MainActivity : ComponentActivity() {
         folderText = label("")
         showFolder()
         button("選擇保存資料夾") { chooseFolder.launch(folder) }
+        label("貼文中的第幾段影片")
+        index = spinner(listOf("1", "2", "3", "4"), savedInstanceState?.getInt("index") ?: 0)
+        button("只下載完整影片（MP4）") { begin(false, videoOnly = true) }
+        label("保留來源音訊。以下設定只適用於 GIF。", 13f)
         width = numberSlider(
         title = "GIF 寬度（像素，保留比例）",
         minimum = 100,
@@ -96,8 +101,6 @@ class MainActivity : ComponentActivity() {
         start = edit("0", true).apply { setText(savedInstanceState?.getString("start") ?: "0") }
         label("片段長度（1–60 秒；預設取前 10 秒）")
         seconds = edit("10", true).apply { setText(savedInstanceState?.getString("seconds") ?: "10") }
-        label("貼文中的第幾段影片")
-        index = spinner(listOf("1", "2", "3", "4"), savedInstanceState?.getInt("index") ?: 0)
         button("下載並轉換 GIF") { begin(false) }
         progress = ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
         root.addView(progress)
@@ -107,14 +110,15 @@ class MainActivity : ComponentActivity() {
             setOnClickListener {
                 result?.let { uri ->
                     try {
-                        startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/gif").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                    } catch (_: ActivityNotFoundException) { status.text = "手機沒有可開啟 GIF 的應用程式，請從檔案管理器查看。" }
+                        startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, resultMime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                    } catch (_: ActivityNotFoundException) { status.text = "手機沒有可開啟此檔案的應用程式，請從檔案管理器查看。" }
                 }
             }
         }
         root.addView(open)
         button("更新擷取引擎") { begin(true) }
         label("GIF 沒有聲音。僅支援可公開存取的影片；純圖片、需要登入或受限制的貼文可能無法擷取。轉換全程在手機進行。", 13f)
+        AppUpdates(this).attach(root)
         consumeShare(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -123,6 +127,8 @@ class MainActivity : ComponentActivity() {
                     progress.visibility = if (state.busy) View.VISIBLE else View.GONE
                     status.text = state.message
                     result = state.result
+                    resultMime = state.mime
+                    open.text = if (state.mime == "video/mp4") "播放已保存的影片" else "開啟已保存的 GIF"
                     open.visibility = if (result != null) View.VISIBLE else View.GONE
                 }
             }
@@ -132,23 +138,26 @@ class MainActivity : ComponentActivity() {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    private fun begin(update: Boolean) {
+    private fun begin(update: Boolean, videoOnly: Boolean = false) {
         if (ConvertService.state.value.busy) return
         try {
             val intent = Intent(this, ConvertService::class.java).putExtra("update", update)
             if (!update) {
                 val normalized = XLink.normalize(url.text.toString())
                 val tree = folder ?: throw IllegalArgumentException("請先選擇保存資料夾。")
-                val offset = start.text.toString().toIntOrNull()
-                val duration = seconds.text.toString().toIntOrNull()
-                require(offset != null && offset in 0..86400) { "起始秒數必須是 0–86400 的整數。" }
-                require(duration != null && duration in 1..60) { "片段長度必須是 1–60 秒。" }
-                prefs.edit().putString("url", url.text.toString()).apply()
                 intent.putExtra("url", normalized).putExtra("tree", tree.toString())
-                    .putExtra("start", offset).putExtra("seconds", duration)
-                    .putExtra("width", width.progress + 100)
-                    .putExtra("fps", fps.progress + 1)
+                    .putExtra("videoOnly", videoOnly)
                     .putExtra("index", index.selectedItem.toString().toInt())
+                if (!videoOnly) {
+                    val offset = start.text.toString().toIntOrNull()
+                    val duration = seconds.text.toString().toIntOrNull()
+                    require(offset != null && offset in 0..86400) { "起始秒數必須是 0–86400 的整數。" }
+                    require(duration != null && duration in 1..60) { "片段長度必須是 1–60 秒。" }
+                    intent.putExtra("start", offset).putExtra("seconds", duration)
+                        .putExtra("width", width.progress + 100)
+                        .putExtra("fps", fps.progress + 1)
+                }
+                prefs.edit().putString("url", url.text.toString()).apply()
             }
             startForegroundService(intent)
         } catch (e: Exception) { status.text = e.message }

@@ -1,0 +1,172 @@
+package com.example.xgif
+
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
+import android.widget.*
+import androidx.activity.ComponentActivity
+import androidx.core.content.FileProvider
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.*
+import org.json.JSONObject
+import java.io.File
+import java.net.URL
+import java.security.MessageDigest
+import javax.net.ssl.HttpsURLConnection
+
+@Suppress("DEPRECATION")
+class AppUpdates(private val activity: ComponentActivity) {
+    private val rootUrl = "https://github.com/Friendly1580/XGif/releases/"
+    private val prefs = activity.getSharedPreferences("app_updates", 0)
+    private val status = TextView(activity)
+    private val action = Button(activity)
+    private val pm = activity.packageManager
+    private val installed = pm.getPackageInfo(activity.packageName, PackageManager.GET_SIGNATURES)
+    private val directory = File(activity.cacheDir, "updates")
+    private data class Release(val code: Int, val name: String, val hash: String, val size: Long)
+    private var pending: Release? = null
+
+    fun attach(root: LinearLayout) {
+        val auto = CheckBox(activity).apply {
+            text = "啟動時自動檢查 App 更新"
+            isChecked = prefs.getBoolean("auto", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("auto", checked).apply()
+                if (checked && action.isEnabled && pending == null) checkLatest()
+            }
+        }
+        root.addView(auto)
+        root.addView(status)
+        root.addView(action)
+        status.text = "XGif " + installed.versionName
+        action.text = "檢查 App 更新"
+        action.setOnClickListener { pending?.let { install(it) } ?: checkLatest() }
+        if (auto.isChecked) checkLatest()
+    }
+
+    private fun checkLatest() {
+        action.isEnabled = false
+        status.text = "正在檢查 XGif 更新…"
+        activity.lifecycleScope.launch {
+            try {
+                val release = withContext(Dispatchers.IO) {
+                    readUrl(rootUrl + "latest/download/update.json") { connection ->
+                        val raw = connection.inputStream.bufferedReader().use { reader ->
+                            val buffer = CharArray(16384)
+                            var length = 0
+                            while (length < buffer.size) {
+                                val count = reader.read(buffer, length, buffer.size - length)
+                                if (count < 0) break
+                                length += count
+                            }
+                            require(length < buffer.size)
+                            String(buffer, 0, length)
+                        }
+                        val json = JSONObject(raw)
+                        Release(json.getInt("versionCode"), json.getString("versionName"),
+                            json.getString("sha256"), json.getLong("size")).also {
+                            require(it.name.matches(Regex("[0-9]+([.][0-9]+){1,3}")))
+                            require(it.hash.matches(Regex("[a-f0-9]{64}")) && it.size in 1L..536870912L)
+                        }
+                    }
+                }
+                if (release.code > installed.versionCode) {
+                    pending = release
+                    status.text = "發現新版 XGif " + release.name + "（" + (release.size / 1048576 + 1) + " MB）"
+                    action.text = "下載並安裝新版"
+                } else {
+                    status.text = "XGif " + installed.versionName + " 已是最新版本"
+                    withContext(Dispatchers.IO) { directory.listFiles()?.filter { it.name.endsWith(".apk") }?.forEach { it.delete() } }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { status.text = "暫時無法檢查 App 更新，可繼續使用。" }
+            finally { action.isEnabled = true }
+        }
+    }
+
+    private fun install(release: Release) {
+        if (!pm.canRequestPackageInstalls()) {
+            status.text = "請允許 XGif 安裝應用程式，返回後再按一次更新。"
+            runCatching {
+                activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + activity.packageName)))
+            }.onFailure { status.text = "請在系統設定內允許 XGif 安裝未知應用程式。" }
+            return
+        }
+        action.isEnabled = false
+        status.text = "正在下載及驗證更新…"
+        activity.lifecycleScope.launch {
+            try {
+                val apk = withContext(Dispatchers.IO) {
+                    directory.mkdirs()
+                    val temp = File.createTempFile("install-", ".part", directory)
+                    try {
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        readUrl(rootUrl + "download/v" + release.name + "/XGif-" + release.name + ".apk") { c ->
+                            c.inputStream.use { input ->
+                                temp.outputStream().buffered().use { out ->
+                                    val buffer = ByteArray(65536)
+                                    var count = 0L
+                                    while (true) {
+                                        ensureActive()
+                                        val n = input.read(buffer)
+                                        if (n < 0) break
+                                        count += n
+                                        check(count <= release.size)
+                                        digest.update(buffer, 0, n)
+                                        out.write(buffer, 0, n)
+                                    }
+                                    check(count == release.size)
+                                }
+                            }
+                        }
+                        check(digest.digest().joinToString("") { "%02x".format(it) } == release.hash)
+                        val file = File(directory, release.hash + ".apk")
+                        check(temp.renameTo(file))
+                        val candidate = pm.getPackageArchiveInfo(file.absolutePath, PackageManager.GET_SIGNATURES)
+                        val current = installed.signatures.orEmpty()
+                        if (candidate == null || candidate.packageName != installed.packageName ||
+                            candidate.versionCode != release.code || candidate.versionName != release.name ||
+                            current.isEmpty() || current.toSet() != candidate.signatures.orEmpty().toSet()) {
+                            file.delete()
+                            error("APK signature or identity mismatch")
+                        }
+                        file
+                    } finally { temp.delete() }
+                }
+                val uri = FileProvider.getUriForFile(activity, activity.packageName + ".updates", apk)
+                activity.startActivity(Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                status.text = "請在 Android 安裝畫面確認更新。"
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                status.text = "下載、簽名驗證或安裝失敗。請檢查網絡、空間及版本來源。"
+                pending = null
+                action.text = "重新檢查 App 更新"
+            } finally { action.isEnabled = true }
+        }
+    }
+
+    private fun <T> readUrl(address: String, read: (HttpsURLConnection) -> T): T {
+        var url = URL(address)
+        repeat(6) {
+            require(url.protocol == "https" && (url.host == "github.com" || url.host.endsWith(".githubusercontent.com")))
+            val c = url.openConnection() as HttpsURLConnection
+            try {
+                c.connectTimeout = 10000
+                c.readTimeout = 30000
+                c.instanceFollowRedirects = false
+                c.useCaches = false
+                c.setRequestProperty("User-Agent", "XGif-Android")
+                when (c.responseCode) {
+                    200 -> return read(c)
+                    301, 302, 303, 307, 308 -> url = URL(url, requireNotNull(c.getHeaderField("Location")))
+                    else -> error("HTTP " + c.responseCode)
+                }
+            } finally { c.disconnect() }
+        }
+        error("Too many redirects")
+    }
+}

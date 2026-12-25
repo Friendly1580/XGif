@@ -9,9 +9,20 @@ android {
         applicationId = "com.example.xgif"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+    }
+    val signingPath = System.getenv("XGIF_SIGNING_FILE")
+    if (!signingPath.isNullOrBlank()) {
+        val production = signingConfigs.create("production") {
+            storeFile = file(signingPath)
+            storeType = "PKCS12"
+            storePassword = System.getenv("XGIF_PASSWORD")
+            keyAlias = "xgif"
+            keyPassword = System.getenv("XGIF_PASSWORD")
+        }
+        buildTypes.getByName("release").signingConfig = production
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
