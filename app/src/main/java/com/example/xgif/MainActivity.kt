@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.*
 import android.text.InputType
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +18,31 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private var mode = 0
+    private fun round(color: Int, radius: Int) = android.graphics.drawable.GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+    }
+    private fun paintButton(b: Button, primary: Boolean) {
+        val bg = if(primary) 0xff106859.toInt() else 0xffe9f3f2.toInt()
+        b.background = android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x24000000),round(bg,12),null)
+        b.setTextColor(if(primary) Color.WHITE else 0xff14564c.toInt())
+        b.isAllCaps = false
+        b.minHeight = dp(46)
+        b.stateListAnimator = null
+    }
+    private fun style(view: View) {
+        if (view is Button && view !is CompoundButton) {
+            paintButton(view,false)
+            (view.layoutParams as? LinearLayout.LayoutParams)?.setMargins(dp(2),dp(4),dp(2),dp(4))
+        }
+        if (view is SeekBar) {
+            val tint = android.content.res.ColorStateList.valueOf(0xff106859.toInt())
+            view.thumbTintList = tint
+            view.progressTintList = tint
+        }
+        if (view is ViewGroup && view !is Spinner) for (i in 0 until view.childCount) style(view.getChildAt(i))
+    }
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
     private lateinit var root: LinearLayout
     private lateinit var url: EditText
@@ -55,9 +81,10 @@ class MainActivity : ComponentActivity() {
         val scroll = ScrollView(this)
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(28), dp(24), dp(28))
-            setBackgroundColor(Color.rgb(246, 248, 252))
+            setPadding(dp(12), dp(14), dp(12), dp(24))
+            setBackgroundColor(Color.rgb(239,244,246))
         }
+        scroll.setBackgroundColor(Color.rgb(239,244,246))
         scroll.addView(root)
         setContentView(scroll)
         scroll.setOnApplyWindowInsetsListener { view, insets ->
@@ -65,54 +92,113 @@ class MainActivity : ComponentActivity() {
             view.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
             insets
         }
-        label("XGif", 32f)
-        AppUpdates(this).attach(root)
-        label("保存完整影片，或把片段變成循環動圖。", 16f)
-        label("影片連結或分享文字")
-        url = edit("X、Bilibili、Instagram 等公開影片", false).apply {
+        val page = root
+        fun card(): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = round(0xffffffff.toInt(),20)
+            setPadding(dp(14),dp(12),dp(14),dp(12))
+            page.addView(this,LinearLayout.LayoutParams(-1,-2).apply { bottomMargin = dp(12) })
+        }
+        fun row(parent: LinearLayout = root) = LinearLayout(this).apply {
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            parent.addView(this,-1,-2)
+        }
+        fun flex() = LinearLayout.LayoutParams(0,-2,1f)
+        val head = row()
+        head.addView(TextView(this).apply {
+            text = "XGif"; textSize = 31f; setTextColor(0xff12243b.toInt()); setTypeface(null,1)
+            setPadding(dp(4),0,0,dp(10))
+        },flex())
+        val gear = Button(this).apply { text = "設定與更新" }
+        head.addView(gear)
+        val settings = card()
+        settings.visibility = View.GONE
+        gear.setOnClickListener { settings.visibility = if(settings.visibility == View.GONE) View.VISIBLE else View.GONE }
+        AppUpdates(this).attach(settings)
+        root = settings
+        button("更新擷取引擎") { begin(true) }
+        label("僅支援可公開存取的影片。登入或受限制內容可能無法擷取。",13f)
+        root = card()
+        val source = row()
+        url = EditText(this).apply {
+            hint = "貼上影片連結或分享文字"
+            textSize = 15f
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine()
             setText(savedInstanceState?.getString("url") ?: "")
+            controls.add(this)
         }
-        button("貼上連結") {
-            val clip = getSystemService(ClipboardManager::class.java).primaryClip
-            if (clip != null && clip.itemCount > 0) url.setText(clip.getItemAt(0).coerceToText(this))
+        source.addView(url,flex())
+        source.addView(Button(this).apply {
+            text = "貼上"
+            controls.add(this)
+            setOnClickListener {
+                val clip = getSystemService(ClipboardManager::class.java).primaryClip
+                if (clip != null && clip.itemCount > 0) url.setText(clip.getItemAt(0).coerceToText(this@MainActivity))
+            }
+        })
+        val multi = row()
+        multi.addView(TextView(this).apply { text = "貼文影片序號" },flex())
+        index = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("1","2","3","4"))
+            setSelection(savedInstanceState?.getInt("index") ?: 0)
+            controls.add(this)
         }
-        label("保存位置")
-        folderText = label("")
-        showFolder()
-        button("選擇保存資料夾") { chooseFolder.launch(folder) }
-        label("貼文中的第幾段影片")
-        index = spinner(listOf("1", "2", "3", "4"), savedInstanceState?.getInt("index") ?: 0)
+        multi.addView(index,dp(88),dp(44))
+        root = card()
+        val tabs = row()
         start = EditText(this)
         seconds = EditText(this)
         picker = VideoPicker(this, root, url, index, start, seconds)
+        val times = row()
         fun timeField(field: EditText, title: String, value: String) {
-            label(title)
+            val group = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            group.addView(TextView(this).apply { text = title; textSize = 13f })
             field.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
             field.setText(value)
-            root.addView(field)
+            field.setSingleLine()
+            group.addView(field,-1,-2)
             controls.add(field)
+            times.addView(group,flex())
         }
-        timeField(start, "起點（秒）", savedInstanceState?.getString("start") ?: "0")
-        timeField(seconds, "終點（秒）", savedInstanceState?.getString("seconds") ?: "10")
-        button("下載完整影片（MP4）") { begin(false, videoOnly = true) }
-        button("保存所選片段（MP4）") { begin(false, videoOnly = true, trim = true) }
-        label("GIF 設定 · 最長 60 秒，保留來源畫面並依 FPS 播放。", 13f)
-        width = numberSlider(
-        title = "GIF 寬度（像素，保留比例）",
-        minimum = 100,
-        maximum = 720,
-        initial = savedInstanceState?.getInt("gifWidthValue", 480) ?: 480,
-        unit = "px"
-        )
-        fps = numberSlider(
-        title = "每秒幀數",
-        minimum = 1,
-        maximum = 50,
-        initial = savedInstanceState?.getInt("gifFpsValue", 24) ?: 24,
-        unit = "FPS"
-        )
-        button("將所選片段轉換為 GIF") { begin(false) }
+        timeField(start,"起點（秒）",savedInstanceState?.getString("start") ?: "0")
+        timeField(seconds,"終點（秒）",savedInstanceState?.getString("seconds") ?: "10")
+        val gif = card()
+        root = gif
+        label("GIF 設定  ·  最長 60 秒",16f)
+        width = numberSlider("寬度",100,720,savedInstanceState?.getInt("gifWidthValue",480) ?: 480,"px")
+        fps = numberSlider("播放幀率",1,50,savedInstanceState?.getInt("gifFpsValue",24) ?: 24,"FPS")
+        root = card()
+        folderText = label("",13f).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE }
+        showFolder()
+        button("選擇保存位置") { chooseFolder.launch(folder) }
+        val export = button("") {
+            if (folder == null) chooseFolder.launch(null)
+            else begin(false, videoOnly = mode != 0, trim = mode == 1)
+        }
+        val choices = listOf("GIF","片段 MP4","完整 MP4").map { name ->
+            Button(this).apply {
+                text = name
+                textSize = 14f
+                minimumWidth = 0
+                minWidth = 0
+                setPadding(0,0,0,0)
+                controls.add(this)
+                tabs.addView(this,flex())
+            }
+        }
+        fun select(n: Int) {
+            mode = n
+            choices.forEachIndexed { i,b ->
+                b.isSelected = i == n
+                paintButton(b, i == n)
+            }
+            picker.mode(n==2)
+            times.visibility = if(n==2) View.GONE else View.VISIBLE
+            gif.visibility = if(n==0) View.VISIBLE else View.GONE
+            export.text = listOf("匯出 GIF","匯出 MP4 片段","下載完整 MP4")[n]
+        }
+        choices.forEachIndexed { i,b -> b.setOnClickListener { select(i) } }
         progress = ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE }
         root.addView(progress)
         status = label("", 15f).apply { setTextIsSelectable(true) }
@@ -127,13 +213,15 @@ class MainActivity : ComponentActivity() {
             }
         }
         root.addView(open)
-        button("更新擷取引擎") { begin(true) }
-        label("GIF 沒有聲音。僅支援可公開存取的影片；純圖片、需要登入或受限制的貼文可能無法擷取。轉換全程在手機進行。", 13f)
+        style(page)
+        paintButton(export,true)
+        select(savedInstanceState?.getInt("mode") ?: 0)
         consumeShare(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 ConvertService.state.collect { state ->
                     controls.forEach { it.isEnabled = !state.busy }
+                    picker.busy(state.busy)
                     progress.visibility = if (state.busy) View.VISIBLE else View.GONE
                     status.text = state.message
                     result = state.result
@@ -186,6 +274,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     override fun onSaveInstanceState(out: Bundle) {
+        out.putInt("mode",mode)
         out.putString("url", url.text.toString()); out.putString("start", start.text.toString()); out.putString("seconds", seconds.text.toString())
         out.putInt("gifWidthValue", width.progress + 100)
         out.putInt("gifFpsValue", fps.progress + 1)
@@ -195,17 +284,8 @@ class MainActivity : ComponentActivity() {
     private fun label(text: String, size: Float = 14f): TextView = TextView(this).apply {
         this.text = text; textSize = size; setTextColor(Color.rgb(24, 35, 52)); setPadding(0, dp(12), 0, dp(8)); root.addView(this)
     }
-    private fun edit(hint: String, numeric: Boolean): EditText = EditText(this).apply {
-        this.hint = hint
-        inputType = if (numeric) InputType.TYPE_CLASS_NUMBER else InputType.TYPE_CLASS_TEXT
-        setSingleLine(true); root.addView(this); controls.add(this)
-    }
     private fun button(text: String, action: () -> Unit): Button = Button(this).apply {
         this.text = text; isAllCaps = false; setOnClickListener { action() }; root.addView(this); controls.add(this)
-    }
-    private fun spinner(items: List<String>, selected: Int): Spinner = Spinner(this).apply {
-        adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, items)
-        setSelection(selected); root.addView(this); controls.add(this)
     }
     private fun numberSlider(
     title: String,
@@ -214,9 +294,7 @@ class MainActivity : ComponentActivity() {
     initial: Int,
     unit: String
     ): SeekBar {
-    label(title)
-
-    val valueText = label("", 20f)
+    val valueText = label("", 15f)
 
     val row = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -237,7 +315,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun refreshValue() {
-        valueText.text = "${minimum + slider.progress} $unit"
+        valueText.text = "$title    ${minimum + slider.progress} $unit"
     }
 
     slider.setOnSeekBarChangeListener(

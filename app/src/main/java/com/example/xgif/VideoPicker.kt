@@ -21,8 +21,19 @@ class VideoPicker(
     private val player = VideoView(a)
     private val preview = Button(a)
     private val range = TextView(a)
-    private val left = SeekBar(a)
-    private val right = SeekBar(a)
+    private val strip = Filmstrip(a)
+    private val still = ImageView(a).apply { setBackgroundColor(0xff111b29.toInt()); scaleType = ImageView.ScaleType.FIT_CENTER }
+    private val hint = TextView(a)
+    private val frames = Frames(a,strip,still,hint)
+    private val stage = FrameLayout(a)
+    private val editor = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
+    fun mode(full: Boolean) { stop(); editor.visibility = if (full) View.GONE else View.VISIBLE }
+    fun busy(value: Boolean) { strip.isEnabled = !value; quality.isEnabled = !value }
+    private fun thumbnails() {
+        val src = options.lastOrNull { it.preview != null }
+        stage.visibility = if (src != null) View.VISIBLE else View.GONE
+        frames.load(src,length,read(start))
+    }
     private var options = emptyList<Quality>()
     private var job: Job? = null
     private var pid: String? = null
@@ -34,28 +45,25 @@ class VideoPicker(
     val selected get() = options.getOrNull(quality.selectedItemPosition - 1)
 
     init {
-        root.addView(info)
-        root.addView(Button(a).apply { text = "重新偵測影片"; setOnClickListener { detect(true) } })
+        val line = LinearLayout(a).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+        line.addView(info,LinearLayout.LayoutParams(0,-2,1f))
+        line.addView(Button(a).apply { text = "重新偵測"; setOnClickListener { detect(true) } })
+        root.addView(line)
         root.addView(quality)
-        root.addView(player, -1, (210*a.resources.displayMetrics.density).toInt())
-        root.addView(preview)
-        root.addView(range)
-        for ((bar, name) in listOf(left to "起點", right to "終點")) {
-            root.addView(TextView(a).apply { text = name })
-            root.addView(bar)
-            bar.contentDescription = name
-            bar.setOnSeekBarChangeListener(object: SeekBar.OnSeekBarChangeListener {
-                override fun onStartTrackingTouch(s: SeekBar) { pause() }
-                override fun onProgressChanged(s: SeekBar, value: Int, user: Boolean) {
-                    if (!user || syncing || length <= 0) return
-                    val low = if (s === left) value.coerceAtMost(length - 1) else left.progress.coerceAtMost((value-1).coerceAtLeast(0))
-                    val high = if (s === right) value.coerceAtLeast(1) else right.progress.coerceAtLeast(low+1)
-                    setTimes(low,high)
-                }
-                override fun onStopTrackingTouch(s: SeekBar) {
-                    if (ready) player.seekTo(s.progress.coerceAtMost((length-1).coerceAtLeast(0)))
-                }
-            })
+        root.addView(editor)
+        stage.setBackgroundColor(0xff111b29.toInt())
+        stage.addView(player,FrameLayout.LayoutParams(-1,-1,android.view.Gravity.CENTER))
+        stage.addView(still,-1,-1)
+        stage.visibility = View.GONE
+        editor.addView(stage,-1,(188*a.resources.displayMetrics.density).toInt())
+        editor.addView(range)
+        editor.addView(strip,-1,(64*a.resources.displayMetrics.density).toInt())
+        editor.addView(hint)
+        editor.addView(preview)
+        strip.onCut = { lo,hi,t ->
+            if (player.visibility == View.VISIBLE) stop()
+            setTimes(lo,hi)
+            frames.seek(t)
         }
         preview.setOnClickListener { play() }
         quality.onItemSelectedListener = listener { stop() }
@@ -65,7 +73,7 @@ class VideoPicker(
         end.doAfterTextChanged { syncFields() }
         a.lifecycle.addObserver(object: androidx.lifecycle.DefaultLifecycleObserver {
             override fun onStop(owner: androidx.lifecycle.LifecycleOwner) { stop() }
-            override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) { cancelProbe() }
+            override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) { frames.reset(); cancelProbe() }
         })
         detect()
     }
@@ -92,6 +100,8 @@ class VideoPicker(
         key = newKey
         cancelProbe()
         stop()
+        frames.reset()
+        stage.visibility = View.GONE
         length = 0
         if (reset) setTimes(0,10000)
         syncFields()
@@ -121,6 +131,7 @@ class VideoPicker(
                 if (length > 0 && (read(end) > length || read(start) >= length))
                     setTimes(read(start).takeIf { it in 0 until length } ?: 0,length)
                 syncFields()
+                thumbnails()
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
                 info.text = "偵測失敗。請確認連結、網絡及公開權限，或更新擷取引擎後重試。仍可用自動畫質下載。"
@@ -151,12 +162,8 @@ class VideoPicker(
     private fun syncFields() {
         if (syncing) return
         pause()
-        left.isEnabled = length > 0
-        right.isEnabled = length > 0
-        left.max = length
-        right.max = length
-        left.progress = read(start)
-        right.progress = read(end)
+        strip.bind(length,read(start),read(end))
+        strip.visibility = if (length > 0) View.VISIBLE else View.GONE
         range.text = runCatching {
             val (lo,hi) = times()
             clock(lo) + " → " + clock(hi) + "  ·  " + SharedVideo.time(hi-lo) + " 秒"
@@ -175,6 +182,7 @@ class VideoPicker(
         ready = false
         player.stopPlayback()
         player.visibility = View.GONE
+        still.visibility = View.VISIBLE
         preview.isEnabled = true
     }
 
@@ -196,6 +204,7 @@ class VideoPicker(
             options.lastOrNull { it.preview != null && !it.silent } ?: options.last { it.preview != null }
         preview.isEnabled = false
         preview.text = "正在載入預覽…"
+        still.visibility = View.GONE
         player.visibility = View.VISIBLE
         player.setOnErrorListener { _,_,_ ->
             stop()
@@ -208,6 +217,7 @@ class VideoPicker(
             preview.isEnabled = true
             if (length == 0 && player.duration > 0) {
                 length = player.duration
+                thumbnails()
                 syncFields()
             }
             if (runCatching { times() }.getOrNull() == (lo to hi)) beginPlayback() else pause()
