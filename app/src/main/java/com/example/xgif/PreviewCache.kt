@@ -22,7 +22,7 @@ class PreviewCache(private val context: Context) {
         }
     }
 
-    suspend fun fetch(link: String, index: Int, report: (Int)->Unit): File =
+    suspend fun fetch(link: String, index: Int, options: List<Quality>, report: (Int)->Unit): File =
         withContext(Dispatchers.IO) {
             engineLock.withLock {
                 ensureActive()
@@ -30,6 +30,39 @@ class PreviewCache(private val context: Context) {
                 context.cacheDir.listFiles()?.filter { it.name.startsWith("preview-") &&
                     it.lastModified() < System.currentTimeMillis()-86400000L }?.forEach { it.deleteRecursively() }
                 check(dir.mkdirs() && dir.usableSpace > 220L*1024*1024) { "預覽需預留 220 MB 空間" }
+                val file = File(dir,"preview.mp4")
+                fun validate() {
+                    check(file.length() in 32L..167772160L) { "empty" }
+                    val reader = MediaMetadataRetriever()
+                    try {
+                        reader.setDataSource(file.absolutePath)
+                        check(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes")
+                        check(reader.getFrameAtTime(0L,MediaMetadataRetriever.OPTION_CLOSEST_SYNC) != null)
+                    } catch (_: Exception) { error("decode") }
+                    finally { reader.release() }
+                }
+                fun reason(e: Exception): String {
+                    val msg = e.message.orEmpty()
+                    return when {
+                        "160 MB" in msg || "max-filesize" in msg -> "超過 160 MB"
+                        "decode" in msg -> "手機無法解碼"
+                        "empty" in msg -> "未取得影片或超出大小限制"
+                        "format" in msg -> "無相容畫質"
+                        e is java.net.SocketTimeoutException -> "連線逾時"
+                        else -> Regex("HTTP(?: Error)? [0-9]{3}").find(msg)?.value ?: "下載中斷"
+                    }
+                }
+                val reasons = linkedSetOf<String>()
+                for (candidate in BiliPreview.candidates(options).take(2)) {
+                    try {
+                        BiliPreview.save(candidate,file,report)
+                        ensureActive()
+                        validate()
+                        return@withLock file
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { reasons.add(reason(e)); file.delete() }
+                }
+                ensureActive()
                 val request = YoutubeDLRequest(link)
                 request.addOption("--no-config")
                 request.addOption("--no-playlist")
@@ -38,23 +71,20 @@ class PreviewCache(private val context: Context) {
                 request.addOption("--retries","1")
                 request.addOption("--fragment-retries","1")
                 request.addOption("--max-filesize","160M")
-                request.addOption("-f","b[ext=mp4][height<=360][vcodec^=avc]/bv[ext=mp4][height<=360][vcodec^=avc]+ba[ext=m4a]/wv*[ext=mp4][vcodec^=avc]/wv*[ext=mp4]/wv*")
-                request.addOption("--merge-output-format","mp4")
+                request.addOption("-f","wv*[ext=mp4][vcodec^=avc]/wv*[ext=mp4]/wv*")
                 request.addOption("--recode-video","mp4")
-                val file = File(dir,"preview.mp4")
                 request.addOption("-o",File(dir,"preview.%(ext)s").absolutePath)
                 try {
                     YoutubeDL.getInstance().execute(request,id,false) { percent,_,_ ->
                         if (percent >= 0 && !closed) report(percent.toInt().coerceIn(0,100))
                     }
                     ensureActive()
-                    check(!closed && file.length() in 32L..167772160L)
-                    val reader = MediaMetadataRetriever()
-                    try {
-                        reader.setDataSource(file.absolutePath)
-                        check(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes")
-                    } finally { reader.release() }
+                    validate()
                     file
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    reasons.add(reason(e))
+                    error("預覽失敗：" + reasons.joinToString("、"))
                 } finally { if (closed) dir.deleteRecursively() }
             }
         }

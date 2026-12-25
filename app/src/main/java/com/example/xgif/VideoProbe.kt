@@ -10,7 +10,7 @@ import kotlinx.coroutines.sync.Mutex
 val engineLock = Mutex()
 
 data class Quality(val label: String, val id: String, val silent: Boolean, val preview: String?,
-                   val headers: Map<String,String>) {
+                   val headers: Map<String,String>, val height: Int, val avc: Boolean) {
     override fun toString() = label
 }
 data class VideoInfo(val title: String, val duration: Int, val options: List<Quality>)
@@ -47,8 +47,8 @@ fun probe(context: Context, link: String, index: Int, pid: String): VideoInfo {
         Quality("$size · ${ext.uppercase()}", id, f.optString("acodec") == "none", preview,
             listOf("User-Agent","Referer","Origin").mapNotNull { key ->
                 headers?.optString(key)?.takeIf { it.isNotBlank() }?.let { key to it }
-            }.toMap())
-    }.sortedByDescending { it.label.endsWith("MP4") }.distinctBy { it.label }
+            }.toMap(), height, f.optString("vcodec").startsWith("avc"))
+    }.sortedByDescending { it.avc }.sortedByDescending { it.label.endsWith("MP4") }.distinctBy { it.label }
     return VideoInfo(json.optString("title","影片").take(120),
         (json.optDouble("duration",0.0) * 1000).toInt().coerceIn(0,86400000), options)
 }

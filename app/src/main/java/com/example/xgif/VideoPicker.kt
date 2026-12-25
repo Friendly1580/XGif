@@ -72,7 +72,7 @@ class VideoPicker(
         val n = sourceIndex
         caching = a.lifecycleScope.launch {
             try {
-                val file = session.fetch(link,n) { value ->
+                val file = session.fetch(link,n,options) { value ->
                     hint.post {
                         if (cache === session && local == null)
                             hint.text = "正在快取預覽：$value%"
@@ -91,7 +91,7 @@ class VideoPicker(
                     cache = null
                     session.close()
                     cacheAction.text = "重試本機預覽"
-                    hint.text = if (e.message?.startsWith("預覽需") == true) e.message
+                    hint.text = if (e.message?.startsWith("預覽") == true) e.message
                         else "快取失敗，請檢查網絡或更新擷取引擎。仍可用秒數剪輯。"
                 }
             }
@@ -215,8 +215,12 @@ class VideoPicker(
                 syncFields()
                 cacheAction.text = "使用本機預覽"
                 cacheAction.visibility = View.VISIBLE
-                thumbnails()
-                if (preview.visibility == View.GONE) fallback()
+                if (BiliPreview.candidates(options).isNotEmpty() && editor.visibility == View.VISIBLE) {
+                    downloadPreview()
+                } else {
+                    thumbnails()
+                    if (preview.visibility == View.GONE) fallback()
+                }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
                 info.text = "偵測失敗。請確認連結、網絡及公開權限，或更新擷取引擎後重試。仍可用自動畫質下載。"
