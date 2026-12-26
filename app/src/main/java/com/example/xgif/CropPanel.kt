@@ -26,10 +26,18 @@ class CropPanel(ctx: Context) : View(ctx) {
     private var active = false
     private var enabledCrop = false
 
+    data class State(val box:CropBox,val choice:Int,val enabled:Boolean)
+    var beforeChange:()->Unit={}
+    var afterChange:()->Unit={}
+    fun snapshot()=State(box,choice,enabledCrop)
+    fun applyState(s:State){
+        box=s.box;choice=s.choice;enabledCrop=s.enabled
+        menu.setSelection(choice);refresh()
+    }
     fun attach(parent: LinearLayout) {
         parent.addView(toggle)
         parent.addView(panel)
-        toggle.setOnClickListener { enabledCrop = !enabledCrop; refresh() }
+        toggle.setOnClickListener { beforeChange(); enabledCrop = !enabledCrop; refresh(); afterChange() }
         val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
         panel.addView(row)
         row.addView(TextView(context).apply { text="裁切比例" })
@@ -44,7 +52,7 @@ class CropPanel(ctx: Context) : View(ctx) {
             text=title; textSize=13f; minWidth=0; minimumWidth=0
             setPadding(0,0,0,0); setOnClickListener { fn() }
         }
-        row.addView(small("置中"){ box=box.centered();invalidate() },(50*d).toInt(),-2)
+        row.addView(small("置中"){ beforeChange();box=box.centered();invalidate();afterChange() },(50*d).toInt(),-2)
         row.addView(small("重設"){ choose(0) },(50*d).toInt(),-2)
         val line = LinearLayout(context)
         panel.addView(line)
@@ -80,9 +88,10 @@ class CropPanel(ctx: Context) : View(ctx) {
     }
     fun export() = box.takeIf { enabledCrop && it!=CropBox() }?.array()
     private fun choose(i:Int) {
+        beforeChange()
         choice=i; menu.setSelection(i)
         box=CropBox.fit(ratio)
-        refresh()
+        refresh();afterChange()
     }
     private fun refresh() {
         toggle.visibility=if(aspect>0f) VISIBLE else GONE
@@ -134,7 +143,7 @@ class CropPanel(ctx: Context) : View(ctx) {
                 corner=if(abs(e.x-x)<min(24*d,r.width()*.38f) && abs(e.y-y)<min(24*d,r.height()*.38f))
                     (if(right) 1 else 0)+(if(bottom) 2 else 0) else -1
                 if(corner<0 && !r.contains(e.x,e.y)) return false
-                down=box; dx=e.x; dy=e.y; active=true
+                beforeChange();down=box; dx=e.x; dy=e.y; active=true
                 parent.requestDisallowInterceptTouchEvent(true)
             }
             MotionEvent.ACTION_MOVE -> if(active) {
@@ -143,6 +152,7 @@ class CropPanel(ctx: Context) : View(ctx) {
                 invalidate()
             }
             MotionEvent.ACTION_CANCEL,MotionEvent.ACTION_UP -> {
+                if(active) afterChange()
                 active=false;parent.requestDisallowInterceptTouchEvent(false)
                 if(e.actionMasked==MotionEvent.ACTION_UP) performClick()
             }

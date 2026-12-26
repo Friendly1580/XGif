@@ -22,86 +22,151 @@ class Filmstrip(context: Context) : View(context) {
     private var duration = 0
     private var lo = 0
     private var hi = 0
-    private var leftHandle = false
-    private var offset = 0f
-    private var dragging = false
     var onCut: (Int,Int,Int)->Unit = {_,_,_->}
-    private val span get() = (width - 2*grip).coerceAtLeast(1f)
-    private fun x(t: Int) = grip + span*(t.toFloat()/duration.coerceAtLeast(1))
-
-    fun bind(total: Int, low: Int, high: Int) {
-        duration = total
-        lo = low.coerceIn(0,(total-1).coerceAtLeast(0))
-        hi = if (total > 0) high.coerceIn(lo+1,total) else 0
-        contentDescription = "剪輯範圍：${SharedVideo.time(lo)} 至 ${SharedVideo.time(hi)} 秒"
+    var edit: (Boolean)->Unit = {}
+    var locate: (Int)->Unit = {}
+    private var head=0
+    private var origin=0.0
+    private var sizeMs=1.0
+    private val span get()=(width-2*grip).coerceAtLeast(1f)
+    private fun x(t:Int)=grip+((t-origin)/sizeMs*span).toFloat()
+    private fun viewWindow(size:Double,anchor:Double,fraction:Double){
+        if(duration<=0)return
+        val (o,s)=Timeline.window(duration,size,anchor,fraction)
+        origin=o;sizeMs=s;invalidate()
+    }
+    fun fit(all:Boolean=false) {
+        viewWindow(if(all) duration.toDouble() else (hi-lo)*1.4,(lo+hi)*.5,.5)
+    }
+    fun point(t:Int,follow:Boolean=false){
+        head=t
+        if(follow && (t<origin || t>origin+sizeMs)) viewWindow(sizeMs,t.toDouble(),.2)
         invalidate()
     }
-
-    override fun onDraw(c: Canvas) {
-        val h = height.toFloat()
-        val w = span / frames.size
-        val pad = 5*scale
-        frames.forEachIndexed { i,b ->
-            val l = grip + i*w
-            val box = RectF(l,pad,l+w,h-pad)
-            ink.color = if (i%2==0) 0xff344052.toInt() else 0xff283547.toInt()
-            c.drawRect(box,ink)
-            if (b != null) {
-                val factor = max(w/b.width,box.height()/b.height)
-                val dx = (w/factor/2).toInt().coerceAtLeast(1)
-                val dy = (box.height()/factor/2).toInt().coerceAtLeast(1)
-                val cx = b.width/2
-                val cy = b.height/2
-                c.drawBitmap(b, Rect(cx-dx,cy-dy,cx+dx,cy+dy),box,ink)
+    fun bind(total:Int,low:Int,high:Int) {
+        if(duration!=total){origin=0.0;sizeMs=max(1,total).toDouble()}
+        duration=total
+        lo=low.coerceIn(0,max(0,total-1))
+        hi=if(total>0) high.coerceIn(lo+1,total) else 0
+        contentDescription="剪輯範圍：$lo 至 $hi 毫秒"
+        invalidate()
+    }
+    private val topPx=32*scale
+    override fun onDraw(c:Canvas){
+        if(duration<=0)return
+        val h=height.toFloat()-4*scale
+        val w=span/frames.size
+        ink.textSize=10*scale
+        ink.textAlign=Paint.Align.CENTER
+        ink.color=0xff49645f.toInt()
+        val step=listOf(5,10,20,50,100,200,500,1000,2000,5000,10000,15000,30000,60000,120000,300000,600000,1800000,3600000,10800000,43200000,86400000)
+            .firstOrNull{it>=sizeMs*78*scale/span} ?: duration
+        var tick=(origin/step).toInt()*step
+        while(tick<=origin+sizeMs){
+            val px=x(tick)
+            if(px>=grip){
+                val label=if(step<1000) "%02d:%02d.%03d".format(java.util.Locale.US,tick/60000,tick/1000%60,tick%1000)
+                    else "%02d:%02d".format(java.util.Locale.US,tick/60000,tick/1000%60)
+                val half=ink.measureText(label)/2
+                c.drawText(label,px.coerceIn(half,max(half,width-half)),14*scale,ink)
+                c.drawRect(px-scale,20*scale,px+scale,topPx,ink)
             }
+            for(i in 1..4){
+                val p=x(tick+step*i/5)
+                if(p in grip..width-grip)c.drawRect(p,26*scale,p+scale,topPx,ink)
+            }
+            tick+=step
         }
-        if (duration <= 0) return
-        val l=x(lo)
-        val r=x(hi)
+        for(i in frames.indices){
+            val l=grip+i*w
+            val box=RectF(l,topPx,l+w,h)
+            ink.color=0xff283547.toInt()
+            c.drawRect(box,ink)
+            val t=origin+sizeMs*(i+.5)/frames.size
+            val b=frames[(t/duration*frames.lastIndex).roundToInt()] ?: continue
+            val factor=max(w/b.width,box.height()/b.height)
+            c.save();c.clipRect(box)
+            c.scale(factor,factor,box.centerX(),box.centerY())
+            c.drawBitmap(b,box.centerX()-b.width/2f,box.centerY()-b.height/2f,ink)
+            c.restore()
+        }
+        val l=x(lo);val r=x(hi)
+        c.save();c.clipRect(grip,topPx,width-grip,h)
         ink.color=0xa6141927.toInt()
-        c.drawRect(grip,pad,l,h-pad,ink)
-        c.drawRect(r,pad,width-grip,h-pad,ink)
+        if(l>grip)c.drawRect(grip,topPx,l,h,ink)
+        if(r<width-grip)c.drawRect(r,topPx,width-grip,h,ink)
         ink.color=0xff56efd0.toInt()
-        c.drawRect(l,pad,r,pad+3*scale,ink)
-        c.drawRect(l,h-pad-3*scale,r,h-pad,ink)
-        for (center in listOf(l-grip/2,r+grip/2)) {
+        c.drawRect(l,topPx,r,topPx+3*scale,ink)
+        c.drawRect(l,h-3*scale,r,h,ink)
+        c.restore()
+        for(center in listOf(l-grip/2,r+grip/2)){
+            if(center !in grip/2..width-grip/2)continue
             ink.color=0xff56efd0.toInt()
-            c.drawRoundRect(center-grip/2,0f,center+grip/2,h,5*scale,5*scale,ink)
+            c.drawRoundRect(center-grip/2,topPx-3*scale,center+grip/2,h+3*scale,5*scale,5*scale,ink)
             ink.color=0xff093831.toInt()
-            c.drawRoundRect(center-1.5f*scale,h*.32f,center+1.5f*scale,h*.68f,scale,scale,ink)
+            c.drawRect(center-scale,topPx+14*scale,center+scale,h-14*scale,ink)
+        }
+        val p=x(head)
+        if(p in grip..width-grip){
+            ink.color=0xffffbb51.toInt()
+            c.drawRect(p-scale,topPx-6*scale,p+scale,h,ink)
+            c.drawCircle(p,topPx-6*scale,4*scale,ink)
         }
     }
 
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (duration <= 0 || !isEnabled) return false
-        when(e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                val l=x(lo)
-                val r=x(hi)
-                leftHandle = e.x <= (l+r)/2
-                val edge = if(leftHandle) l else r
-                val center = edge + (if(leftHandle) -grip/2 else grip/2)
-                dragging = abs(e.x-center) <= 28*scale
-                if (!dragging) return false
-                offset = e.x-edge
-                parent.requestDisallowInterceptTouchEvent(true)
-            }
-            MotionEvent.ACTION_CANCEL -> {
-                dragging=false
-                parent.requestDisallowInterceptTouchEvent(false)
-                return true
-            }
+    private var mode=0
+    private var downX=0f
+    private var initial=0.0
+    private var a=0
+    private var b=0
+    private var moved=false
+    private val pinch=ScaleGestureDetector(context,object:ScaleGestureDetector.SimpleOnScaleGestureListener(){
+        override fun onScale(d:ScaleGestureDetector):Boolean{
+            val f=((d.focusX-grip)/span).coerceIn(0f,1f).toDouble()
+            viewWindow(sizeMs/d.scaleFactor,origin+sizeMs*f,f)
+            return true
         }
-        if (!dragging) return false
-        val at = ((e.x-offset-grip)/span*duration).roundToInt()
-        val (a,b) = Cut.move(duration,lo,hi,leftHandle,at)
-        onCut(a,b,if(leftHandle) a else b-1)
-        if (e.actionMasked == MotionEvent.ACTION_UP) {
-            dragging=false
-            parent.requestDisallowInterceptTouchEvent(false)
-            performClick()
+    })
+    override fun onTouchEvent(e:MotionEvent):Boolean{
+        if(duration<=0 || !isEnabled)return false
+        pinch.onTouchEvent(e)
+        when(e.actionMasked){
+            MotionEvent.ACTION_DOWN->{
+                parent.requestDisallowInterceptTouchEvent(true)
+                downX=e.x;initial=origin;a=lo;b=hi;moved=false
+                val l=x(a);val r=x(b)
+                mode=when{
+                    e.y<topPx -> 0
+                    l>=grip && e.x in l-grip*1.5f..min(l+4*scale,(l+r)/2) -> 1
+                    r<=width-grip && e.x in max(r-4*scale,(l+r)/2)..r+grip*1.5f -> 2
+                    e.x in l..r -> 3
+                    else -> 0
+                }
+                edit(true)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> mode=4
+            MotionEvent.ACTION_MOVE -> if(mode!=4){
+                val dx=e.x-downX
+                if(!moved && abs(dx)<2*scale)return true
+                moved=true
+                val dt=(dx/span*sizeMs).roundToInt()
+                if(mode==0)viewWindow(sizeMs,initial-dt,0.0)
+                else {
+                    val (low,high)=if(mode==3)Timeline.move(duration,a,b,dt)
+                        else Cut.move(duration,a,b,mode==1,(if(mode==1)a else b)+dt)
+                    if(low!=lo || high!=hi)onCut(low,high,if(mode==2)high else low)
+                }
+            }
+            MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{
+                parent.requestDisallowInterceptTouchEvent(false)
+                edit(false)
+                if(e.actionMasked==MotionEvent.ACTION_UP && mode!=4 && !moved){
+                    locate((origin+(downX-grip)/span*sizeMs).roundToInt().coerceIn(lo,hi))
+                    performClick()
+                }
+            }
         }
         return true
     }
-    override fun performClick(): Boolean { super.performClick(); return true }
+    override fun performClick():Boolean {super.performClick();return true}
 }

@@ -154,15 +154,16 @@ class MainActivity : ComponentActivity() {
         fun timeField(field: EditText, title: String, value: String) {
             val group = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             group.addView(TextView(this).apply { text = title; textSize = 13f })
-            field.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            field.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            field.textSize=16f
             field.setText(value)
             field.setSingleLine()
             group.addView(field,-1,-2)
             controls.add(field)
             times.addView(group,flex())
         }
-        timeField(start,"起點（秒）",savedInstanceState?.getString("start") ?: "0")
-        timeField(seconds,"終點（秒）",savedInstanceState?.getString("seconds") ?: "10")
+        timeField(start,"起點（分:秒.毫秒）",savedInstanceState?.getString("start") ?: "0")
+        timeField(seconds,"終點（分:秒.毫秒）",savedInstanceState?.getString("seconds") ?: "10")
         val gif = card()
         root = gif
         label("GIF 設定  ·  最長 60 秒",16f)

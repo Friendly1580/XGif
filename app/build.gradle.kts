@@ -10,8 +10,12 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 17
-        versionName = "1.9.2"
+        versionName = "1.9.3"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+    }
+    buildTypes.getByName("debug") {
+        applicationIdSuffix = ".timeline193"
+        versionNameSuffix = "-R1"
     }
     val signingPath = System.getenv("XGIF_SIGNING_FILE")
     if (!signingPath.isNullOrBlank()) {

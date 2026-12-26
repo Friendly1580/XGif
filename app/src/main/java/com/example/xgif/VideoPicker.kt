@@ -15,6 +15,7 @@ import android.view.View
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.core.widget.doAfterTextChanged
+import androidx.core.widget.doBeforeTextChanged
 import androidx.lifecycle.lifecycleScope
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.*
@@ -93,6 +94,7 @@ class VideoPicker(
         if (bounds == null || length <= 0) return
         val (lo,hi) = bounds
         cursor = ms.coerceIn(lo,hi)
+        strip.point(cursor,playing!=null || dragging)
         seek.max = hi-lo
         if (!dragging) seek.progress = cursor-lo
         position.text = clock(cursor-lo) + " / " + clock(hi-lo) + "  ·  原片 " + clock(cursor)
@@ -222,6 +224,119 @@ class VideoPicker(
     private var length = 0
     val selected get() = options.getOrNull(quality.selectedItemPosition - 1)
 
+    private data class Edit(val lo:Int,val hi:Int,val crop:CropPanel.State)
+    private val history=EditStack<Edit>()
+    private var before:Edit?=null
+    private var typing=false
+    private var stepping:Job?=null
+    private val loop=CheckBox(a).apply { text="循環" }
+    private var rate=1f
+    private val tools=LinearLayout(a).apply{orientation=LinearLayout.VERTICAL}
+    private fun state()=runCatching{val (l,h)=times();Edit(l,h,crop.snapshot())}.getOrNull()
+    private fun finishEdit(){
+        val old=before
+        before=null;typing=false
+        if(old!=null)state()?.let{history.record(old,it)}
+    }
+    private fun beginEdit(){
+        stepping?.cancel()
+        finishEdit()
+        before=state()
+    }
+    private fun jump(redo:Boolean){
+        stepping?.cancel()
+        finishEdit()
+        val saved=history.jump(state()?:return,redo)
+        if(saved==null){note(if(redo)"沒有可重做的操作" else "沒有可復原的操作");return}
+        crop.applyState(saved.crop)
+        setTimes(saved.lo,saved.hi)
+        strip.fit()
+    }
+    private fun note(msg:String)=Toast.makeText(a,msg,Toast.LENGTH_SHORT).show()
+    private fun change(left:Boolean,t:Int){
+        val now=state()?:return
+        if(!strip.isEnabled || t !in 0..length || (if(left)t>=now.hi else t<=now.lo)){
+            note("已到片段邊界");return
+        }
+        beginEdit()
+        setTimes(if(left)t else now.lo,if(left)now.hi else t,t)
+        strip.point(t,true)
+        finishEdit()
+    }
+    private fun step(left:Boolean,forward:Boolean){
+        val now=state()?:return
+        val at=if(left)now.lo else now.hi
+        pause()
+        stepping?.cancel()
+        stepping=a.lifecycleScope.launch {
+            try{
+                val t=frameStep(local ?: picture,stream(),at,forward,length)
+                ensureActive()
+                stepping=null
+                if(t==null)note("已到影片邊界")
+                else if(state()==now)change(left,t)
+            }catch(e:CancellationException){throw e}
+            catch(_:Exception){note("讀不到影格時間，請試用本機預覽")}
+        }
+    }
+    private fun setupTools(){
+        editor.addView(tools)
+        fun row()=LinearLayout(a).also{tools.addView(it)}
+        fun LinearLayout.add(v:View,weight:Float=1f){
+            addView(v,LinearLayout.LayoutParams(0,-2,weight))
+        }
+        fun LinearLayout.key(label:String,fn:()->Unit){
+            add(Button(a).apply{
+                text=label;textSize=12f;minWidth=0;minimumWidth=0
+                setPadding(0,0,0,0)
+                setOnClickListener{if(strip.isEnabled)fn()}
+            })
+        }
+        row().apply{
+            key("全片"){strip.fit(true)}
+            key("放大選段"){strip.fit()}
+            key("復原"){jump(false)}
+            key("重做"){jump(true)}
+        }
+        for(left in listOf(true,false)){
+            val name=if(left)"起點" else "終點"
+            row().apply{
+                add(TextView(a).apply{text=name;textSize=13f},.55f)
+                key("−1 幀"){step(left,false)}
+                key("設於指針"){change(left,cursor)}
+                key("+1 幀"){step(left,true)}
+            }
+        }
+        val speeds=listOf(.25f,.5f,1f,1.5f,2f)
+        row().apply{
+            gravity=android.view.Gravity.CENTER_VERTICAL
+            add(loop)
+            add(TextView(a).apply{text="預覽速度"})
+            add(Spinner(a).apply{
+                adapter=ArrayAdapter(a,android.R.layout.simple_spinner_dropdown_item,speeds.map{"$it×"})
+                setSelection(2)
+                onItemSelectedListener=listener{rate=speeds[selectedItemPosition.coerceIn(0,4)];engine?.setPlaybackSpeed(rate)}
+            },1.35f)
+        }
+        loop.setOnCheckedChangeListener{_,v->engine?.repeatMode=if(v)Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF}
+        tools.addView(TextView(a).apply {
+            text="雙指縮放 · 拖刻度平移 · 拖框內移動整段\n點選段定位 · 時間可輸入秒數或 03:54.266"
+            textSize=12f
+        })
+        strip.edit={if(it)beginEdit() else finishEdit()}
+        strip.locate={t->
+            stop();showPosition(t);frames.seek(t.coerceAtMost(read(end)-1));updateButton()
+        }
+        crop.beforeChange={beginEdit()}
+        crop.afterChange={finishEdit()}
+        for(field in listOf(start,end)){
+            field.setOnFocusChangeListener{_,focused->if(!focused && typing)finishEdit()}
+            field.doBeforeTextChanged{_,_,_,_->
+                if(!syncing && !typing){beginEdit();typing=true}
+            }
+        }
+    }
+
     init {
         val line = LinearLayout(a).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
         line.addView(info,LinearLayout.LayoutParams(0,-2,1f))
@@ -249,7 +364,8 @@ class VideoPicker(
         crop.attach(editor)
         attachSeek()
         editor.addView(range)
-        editor.addView(strip,-1,(64*a.resources.displayMetrics.density).toInt())
+        editor.addView(strip,-1,(96*a.resources.displayMetrics.density).toInt())
+        setupTools()
         editor.addView(hint)
         editor.addView(origin)
         editor.addView(meter)
@@ -275,7 +391,7 @@ class VideoPicker(
             } else downloadPreview()
         }
         strip.onCut = { lo,hi,t ->
-            setTimes(lo,hi,if (t == lo) lo else hi)
+            setTimes(lo,hi,t)
         }
         preview.setOnClickListener { play() }
         quality.onItemSelectedListener = listener { stop(); if (options.isNotEmpty() && caching?.isActive != true) showSource() }
@@ -284,7 +400,7 @@ class VideoPicker(
         start.doAfterTextChanged { syncFields() }
         end.doAfterTextChanged { syncFields(read(end)) }
         a.lifecycle.addObserver(object: androidx.lifecycle.DefaultLifecycleObserver {
-            override fun onStop(owner: androidx.lifecycle.LifecycleOwner) { stop() }
+            override fun onStop(owner: androidx.lifecycle.LifecycleOwner) { stepping?.cancel();stop() }
             override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) { frames.reset(); clearCache(); cancelProbe() }
         })
         detect()
@@ -319,6 +435,7 @@ class VideoPicker(
         stage.visibility = View.GONE
         length = 0
         if (reset) { crop.reset(); setTimes(0,10000) }
+        before=null;typing=false;history.clear();stepping?.cancel()
         syncFields()
         streams = emptyList()
         rejected.clear()
@@ -366,9 +483,7 @@ class VideoPicker(
     }
 
     private fun clock(ms: Int) = "%02d:%02d.%03d".format(java.util.Locale.US,ms/60000,ms/1000%60,ms%1000)
-    private fun read(field: EditText) = field.text.toString().toBigDecimalOrNull()
-        ?.takeIf { it >= java.math.BigDecimal.ZERO && it <= java.math.BigDecimal(86400) }
-        ?.movePointRight(3)?.toInt() ?: -1
+    private fun read(field: EditText) = Timeline.parse(field.text.toString())
 
     fun times(): Pair<Int,Int> {
         val lo = read(start)
@@ -379,8 +494,8 @@ class VideoPicker(
 
     private fun setTimes(lo: Int, hi: Int, at: Int = lo) {
         syncing = true
-        start.setText(SharedVideo.time(lo))
-        end.setText(SharedVideo.time(hi))
+        start.setText(clock(lo))
+        end.setText(clock(hi))
         syncing = false
         syncFields(at)
     }
@@ -393,6 +508,7 @@ class VideoPicker(
         updateButton()
         strip.bind(length,read(start),read(end))
         strip.visibility = if (length > 0) View.VISIBLE else View.GONE
+        tools.visibility=strip.visibility
         range.text = runCatching {
             val (lo,hi) = times()
             clock(lo) + " → " + clock(hi) + "  ·  " + SharedVideo.time(hi-lo) + " 秒"
@@ -480,6 +596,8 @@ class VideoPicker(
             engine = active
             player.player = active
             active.setSeekParameters(SeekParameters.EXACT)
+            active.setPlaybackSpeed(rate)
+            active.repeatMode=if(loop.isChecked) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             val measuring = length == 0
             val item = MediaItem.Builder().setUri(uri)
             if (!measuring) item.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()

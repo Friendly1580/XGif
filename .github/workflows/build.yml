@@ -2,7 +2,7 @@ name: Build APK
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches: [test/timeline-193-r1]
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -20,7 +20,24 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - run: chmod +x gradlew
       - run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
+      - name: Verify tests and APK
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as et
+          roots=[et.parse(p).getroot() for p in pathlib.Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml')]
+          print('TEST COUNT',sum(int(r.get('tests')) for r in roots))
+          for name, count in [('TimelineTest',6),('PreviewCacheTest',5), ('PreviewFallbackTest',7)]:
+              root=next(r for r in roots if r.get('name')=='com.example.xgif.'+name)
+              assert len(root.findall('testcase')) == count
+              for case in root.findall('testcase'):
+                  assert not list(case)
+                  print('PASS',case.get('name'))
+          PY
+          cp app/build/outputs/apk/debug/app-debug.apk XGIF-1.9.3-R1.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify XGIF-1.9.3-R1.apk
+          sha256sum XGIF-1.9.3-R1.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: XGif-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: XGIF-R1
+          path: XGIF-1.9.3-R1.apk
+          compression-level: 0
