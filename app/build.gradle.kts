@@ -13,6 +13,10 @@ android {
         versionName = "1.9.1"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
+    buildTypes.getByName("debug") {
+        applicationIdSuffix = ".audiotest"
+        versionNameSuffix = "-audio-test"
+    }
     val signingPath = System.getenv("XGIF_SIGNING_FILE")
     if (!signingPath.isNullOrBlank()) {
         val production = signingConfigs.create("production") {

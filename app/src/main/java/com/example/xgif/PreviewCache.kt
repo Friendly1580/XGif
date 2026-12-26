@@ -31,14 +31,15 @@ class PreviewCache(private val context: Context) {
                     it.lastModified() < System.currentTimeMillis()-86400000L }?.forEach { it.deleteRecursively() }
                 check(dir.mkdirs() && dir.usableSpace > 390L*1024*1024) { "預覽需預留 390 MB 空間" }
                 val file = File(dir,"preview.mp4")
-                fun validate() {
+                fun validate(file: File) {
                     check(file.length() in 32L..167772160L) { "empty" }
                     val reader = MediaMetadataRetriever()
                     try {
                         reader.setDataSource(file.absolutePath)
                         check(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes")
                         check(reader.getFrameAtTime(0L,MediaMetadataRetriever.OPTION_CLOSEST_SYNC) != null)
-                    } catch (_: Exception) { error("decode") }
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { error("decode") }
                     finally { reader.release() }
                 }
                 fun reason(e: Exception): String {
@@ -53,7 +54,8 @@ class PreviewCache(private val context: Context) {
                     }
                 }
                 val reasons = linkedSetOf<String>()
-                var backup: File? = null
+                val backup = File(dir,"picture.mp4")
+                val merged = File(dir,"combined.mp4")
                 val audioFile = File(dir,"track.m4a")
                 val sound = audio?.let { stream ->
                     async(Dispatchers.IO) {
@@ -64,35 +66,37 @@ class PreviewCache(private val context: Context) {
                         catch (_: Exception) { null }
                     }
                 }
-                for (candidate in BiliPreview.candidates(options).take(2)) {
-                    try {
-                        BiliPreview.save(candidate,file,report)
-                        ensureActive()
-                        validate()
-                        if (PreviewAudio.hasAudio(file)) {
-                            sound?.cancel()
-                            return@withLock file
-                        }
-                        val video = File(dir,"picture.mp4")
-                        check(file.renameTo(video))
-                        backup = video
-                        withContext(Dispatchers.Main) { onVideo(video) }
-                        report(-1)
-                        val track = sound?.await()
-                        if (track != null) {
-                            try {
-                                val merged = PreviewAudio.combine(video,track,File(dir,"combined.mp4"))
-                                audioFile.delete()
-                                return@withLock merged
-                            } catch (e: CancellationException) { throw e }
-                            catch (_: Exception) { reasons.add("音軌合併失敗") }
-                        }
-                        break
-                    } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { reasons.add(reason(e)); file.delete() }
+                val direct = try {
+                    tryPreviews(BiliPreview.candidates(options), file, backup, merged,
+                        active = { !closed },
+                        download = { candidate ->
+                            BiliPreview.save(candidate,file,report)
+                            ensureActive()
+                            validate(file)
+                            PreviewAudio.hasAudio(file)
+                        },
+                        onVideo = { withContext(Dispatchers.Main) { onVideo(backup) } },
+                        combine = { video ->
+                            report(-1)
+                            val track = sound?.await()
+                            if (track == null) false else {
+                                check(dir.usableSpace > video.length() + track.length())
+                                PreviewAudio.combine(video,track,merged)
+                                validate(merged)
+                                true
+                            }
+                        },
+                        hasSound = { !it.silent },
+                        failed = { e, merging ->
+                            reasons.add(if (merging) "音軌合併失敗" else reason(e))
+                        })
+                } finally {
+                    sound?.cancelAndJoin()
+                    audioFile.delete()
                 }
                 ensureActive()
-                sound?.cancel()
+                PreviewFallback.requireActive(!closed)
+                if (direct != null) return@withLock direct
                 val request = YoutubeDLRequest(link)
                 request.addOption("--no-config")
                 request.addOption("--no-playlist")
@@ -106,18 +110,73 @@ class PreviewCache(private val context: Context) {
                 request.addOption("--recode-video","mp4")
                 request.addOption("-o",File(dir,"preview.%(ext)s").absolutePath)
                 try {
+                    PreviewFallback.requireActive(isActive && !closed)
                     YoutubeDL.getInstance().execute(request,id,false) { percent,_,_ ->
                         if (percent >= 0 && !closed) report(percent.toInt().coerceIn(0,100))
                     }
                     ensureActive()
-                    validate()
-                    file
+                    PreviewFallback.requireActive(!closed)
+                    validate(file)
+                    if (backup.exists() && !PreviewAudio.hasAudio(file)) {
+                        file.delete()
+                        backup
+                    } else file
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
-                    backup?.let { return@withLock it }
+                    PreviewFallback.checkFailure(e, isActive && !closed)
+                    file.delete()
+                    if (backup.exists()) return@withLock backup
                     reasons.add(reason(e))
                     error("預覽失敗：" + reasons.joinToString("、"))
                 } finally { if (closed) dir.deleteRecursively() }
             }
         }
+}
+
+/** Preserve the first decodable silent file: Frames may already be reading it. */
+internal suspend fun <T : Any> tryPreviews(
+    candidates: List<T>, file: File, backup: File, merged: File,
+    active: () -> Boolean,
+    download: suspend (T) -> Boolean,
+    onVideo: suspend () -> Unit,
+    combine: suspend (File) -> Boolean,
+    failed: (Exception, Boolean) -> Unit,
+    hasSound: (T) -> Boolean
+): File? {
+    val plan = PreviewFallback<T>(candidates) { hasSound(it) }
+    val job = currentCoroutineContext().job
+    fun running() = job.isActive && active()
+    while (true) {
+        val candidate = plan.next(running()) ?: return null
+        var merging = false
+        var result: File? = null
+        try {
+            val audible = download(candidate)
+            PreviewFallback.requireActive(running())
+            if (audible) {
+                result = file
+                return file
+            }
+            val video = if (!plan.hasBackup()) {
+                check(file.renameTo(backup))
+                plan.rememberSilent()
+                onVideo()
+                backup
+            } else file
+            PreviewFallback.requireActive(running())
+            merging = true
+            val ok = combine(video)
+            PreviewFallback.requireActive(running())
+            if (ok) {
+                result = merged
+                return merged
+            }
+        } catch (e: Exception) {
+            PreviewFallback.checkFailure(e, running())
+            failed(e, merging)
+        } finally {
+            if (result != file) file.delete()
+            if (result != merged) merged.delete()
+        }
+    }
 }
