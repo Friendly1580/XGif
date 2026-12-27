@@ -10,7 +10,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.ui.PlayerView
+import android.view.TextureView
 import android.view.View
 import android.widget.*
 import androidx.activity.ComponentActivity
@@ -30,19 +30,19 @@ class VideoPicker(
 ) {
     private val info = TextView(a)
     private val quality = Spinner(a)
-    private val player = PlayerView(a).apply { useController = false }
+    private val player = TextureView(a)
     private var engine: ExoPlayer? = null
     private val preview = Button(a)
     private val range = TextView(a)
     private val strip = Filmstrip(a)
-    private val still = ImageView(a).apply { setBackgroundColor(0xff111b29.toInt()); scaleType = ImageView.ScaleType.FIT_CENTER }
+    private val still = ImageView(a).apply { setBackgroundColor(0xff111b29.toInt()); scaleType = ImageView.ScaleType.FIT_XY }
     private val hint = TextView(a)
     private val frames = Frames(a,strip,still,hint)
     val crop = CropPanel(a)
     private val stage = FrameLayout(a)
     private val editor = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
     fun mode(full: Boolean) { stop(); editor.visibility = if (full) View.GONE else View.VISIBLE }
-    fun busy(value: Boolean) { if(value) pause(); crop.isEnabled = !value; strip.isEnabled = !value; quality.isEnabled = !value }
+    fun busy(value: Boolean) { if(value) pause(); crop.enableEditing(!value); strip.isEnabled = !value; quality.isEnabled = !value }
     private var cache: PreviewCache? = null
     private var caching: Job? = null
     private var local: java.io.File? = null
@@ -405,17 +405,8 @@ class VideoPicker(
         stage.addView(player,FrameLayout.LayoutParams(-1,-1,android.view.Gravity.CENTER))
         stage.addView(still,-1,-1)
         stage.addView(crop,-1,-1)
-        still.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
-            private var last: android.graphics.drawable.Drawable? = null
-            override fun onPreDraw(): Boolean {
-                val drawable = still.drawable
-                if (drawable != null && still.isShown && drawable !== last) {
-                    crop.source(drawable.intrinsicWidth,drawable.intrinsicHeight)
-                    last = drawable
-                }
-                return true
-            }
-        })
+        crop.bind(player,still)
+        frames.onSize={w,h-> if(engine==null)crop.source(w,h) }
         stage.visibility = View.GONE
         editor.addView(stage,-1,(188*a.resources.displayMetrics.density).toInt())
         crop.attach(editor)
@@ -453,7 +444,11 @@ class VideoPicker(
             setTimes(lo,hi,t)
         }
         preview.setOnClickListener { play() }
-        quality.onItemSelectedListener = listener { stop(); if (options.isNotEmpty() && caching?.isActive != true) showSource() }
+        quality.onItemSelectedListener = listener {
+            stop()
+            setCropResolution()
+            if (options.isNotEmpty() && caching?.isActive != true) showSource()
+        }
         index.onItemSelectedListener = listener { detect() }
         url.doAfterTextChanged { detect() }
         start.doAfterTextChanged { syncFields() }
@@ -468,6 +463,12 @@ class VideoPicker(
     private fun listener(fn: () -> Unit) = object: AdapterView.OnItemSelectedListener {
         override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) = fn()
         override fun onNothingSelected(parent: AdapterView<*>?) {}
+    }
+
+    private fun setCropResolution() {
+        val picked=selected
+        val output=picked ?: options.firstOrNull { it.width>1 && it.height>1 }
+        crop.resolution(output?.width ?: 0,output?.height ?: 0,picked==null)
     }
 
     private fun cancelProbe() {
@@ -519,6 +520,7 @@ class VideoPicker(
                 audio = data.audio
                 quality.adapter = ArrayAdapter(a, android.R.layout.simple_spinner_dropdown_item,
                     listOf("自動選擇畫質") + options.map { it.label })
+                setCropResolution()
                 quality.visibility = View.VISIBLE
                 preview.visibility = if (streams.isNotEmpty()) View.VISIBLE else View.GONE
                 val duration = if (length > 0) clock(length) else "長度未知"
@@ -597,7 +599,7 @@ class VideoPicker(
         val old = engine
         engine = null
         if (old != null) {
-            player.player = null
+            old.clearVideoTextureView(player)
             old.release()
         }
         player.visibility = View.GONE
@@ -660,7 +662,7 @@ class VideoPicker(
             val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(a,http))
             val active = ExoPlayer.Builder(a).setMediaSourceFactory(factory).build()
             engine = active
-            player.player = active
+            active.setVideoTextureView(player)
             active.setSeekParameters(SeekParameters.EXACT)
             volume()
             if(length>0)trackBuffer(active,hi-lo)

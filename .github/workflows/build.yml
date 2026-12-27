@@ -2,7 +2,7 @@ name: Build APK
 on:
   workflow_dispatch:
   push:
-    branches: [test/gif-193-r3]
+    branches: [test/crop-193-r4]
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -34,18 +34,18 @@ jobs:
           roots=[et.parse(p).getroot() for p in pathlib.Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml')]
           assert all(int(r.get('skipped')) == 0 for r in roots)
           print('TEST COUNT',sum(int(r.get('tests')) for r in roots))
-          for name, count in [('GifRenderTest',5),('GifSequenceTest',7),('PreviewPlanTest',8),('TimelineTest',6),('PreviewCacheTest',5), ('PreviewFallbackTest',7)]:
+          for name, count in [('CropEditTest',6),('CropViewportTest',6),('CropFiltersTest',4),('CropBoxTest',2),('GifRenderTest',5),('GifSequenceTest',7),('PreviewPlanTest',8),('TimelineTest',6),('PreviewCacheTest',5), ('PreviewFallbackTest',7)]:
               root=next(r for r in roots if r.get('name')=='com.example.xgif.'+name)
               assert len(root.findall('testcase')) == count
               for case in root.findall('testcase'):
                   assert not list(case)
                   print('PASS',case.get('name'))
           PY
-          cp app/build/outputs/apk/debug/app-debug.apk XGIF-1.9.3-R3.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify XGIF-1.9.3-R3.apk
-          sha256sum XGIF-1.9.3-R3.apk
+          cp app/build/outputs/apk/debug/app-debug.apk XGIF-1.9.3-R4.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify XGIF-1.9.3-R4.apk
+          sha256sum XGIF-1.9.3-R4.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: XGIF-R3
-          path: XGIF-1.9.3-R3.apk
+          name: XGIF-R4
+          path: XGIF-1.9.3-R4.apk
           compression-level: 0

@@ -12,6 +12,7 @@ import kotlin.math.*
 
 class Frames(private val a: ComponentActivity, val strip: Filmstrip, val image: ImageView,
              private val hint: TextView) {
+    var onSize:(Int,Int)->Unit={_,_->}
     private var work:Job?=null
     private var requests=Channel<Unit>(Channel.CONFLATED)
     private var times=emptyList<Int>()
@@ -69,8 +70,11 @@ class Frames(private val a: ComponentActivity, val strip: Filmstrip, val image: 
                     if(local!=null)reader.setDataSource(url) else reader.setDataSource(url,requireNotNull(source).headers)
                     val w=reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 640
                     val h=reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 360
-                    w to h
+                    val angle=reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    if(angle%180!=0) h to w else w to h
                 }
+                ensureActive()
+                onSize(w,h)
                 suspend fun frame(t:Int,large:Boolean,precise:Boolean):Bitmap?=withContext(Dispatchers.IO){
                     val edge=if(large)540 else 144
                     val mode=if(precise)MediaMetadataRetriever.OPTION_CLOSEST else MediaMetadataRetriever.OPTION_CLOSEST_SYNC
