@@ -36,8 +36,9 @@ private class PixelCrop(private val box: CropBox) : MatrixTransformation {
 }
 
 @androidx.media3.common.util.UnstableApi
-suspend fun cropClip(ctx: Context, source: File, crop: CropBox): File = withContext(Dispatchers.Main) {
-    val dest = File(source.parentFile,"cropped.mp4")
+suspend fun cropClip(ctx: Context, source: File, crop: CropBox,
+    dest:File=File(source.parentFile,"cropped.mp4"), trim:Pair<Int,Int>?=null): File = withContext(Dispatchers.Main) {
+    check(dest!=source && !dest.exists())
     // Media3 angles are counterclockwise. Mirror in display axes AFTER rotating.
     val effects = buildList<Effect> {
         if (crop.turns != 0) add(ScaleAndRotateTransformation.Builder()
@@ -46,10 +47,17 @@ suspend fun cropClip(ctx: Context, source: File, crop: CropBox): File = withCont
             .setScale(if (crop.flipX) -1f else 1f, if (crop.flipY) -1f else 1f).build())
         if (crop.w != 1f || crop.h != 1f) add(PixelCrop(crop))
     }
-    val item = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(source)))
+    val media=MediaItem.Builder().setUri(Uri.fromFile(source))
+    trim?.let { (lo,hi) ->
+        require(lo>=0 && hi>lo)
+        media.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+            .setStartPositionMs(lo.toLong()).setEndPositionMs(hi.toLong()).build())
+    }
+    val item = EditedMediaItem.Builder(media.build())
         .setEffects(Effects(emptyList(),effects)).build()
     suspendCancellableCoroutine { cont ->
         val transformer = Transformer.Builder(ctx).setVideoMimeType(MimeTypes.VIDEO_H264)
+            .setAudioMimeType(MimeTypes.AUDIO_AAC)
             .addListener(object: Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                     if (cont.isActive) cont.resume(dest)

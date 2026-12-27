@@ -5,9 +5,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <application android:label="XGIF R4" android:icon="@drawable/xgif_launcher" android:roundIcon="@drawable/xgif_launcher" android:theme="@android:style/Theme.Material.Light.NoActionBar"
+    <application android:label="XGIF R5" android:icon="@drawable/xgif_launcher" android:roundIcon="@drawable/xgif_launcher" android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:allowBackup="false" android:extractNativeLibs="true" android:supportsRtl="true">
-        <activity android:name=".MainActivity" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" android:exported="true" android:windowSoftInputMode="adjustResize">
+        <activity android:name=".MainActivity" android:launchMode="singleTop" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

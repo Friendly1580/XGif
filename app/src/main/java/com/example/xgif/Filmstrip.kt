@@ -15,6 +15,7 @@ object Cut {
 }
 
 class Filmstrip(context: Context) : View(context) {
+    private val rulerColor = if (ThemeMode.dark(context)) 0xffb7d7d4.toInt() else 0xff49645f.toInt()
     private val scale = resources.displayMetrics.density
     private val grip = 18f*scale
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -67,7 +68,7 @@ class Filmstrip(context: Context) : View(context) {
         val w=span/frames.size
         ink.textSize=10*scale
         ink.textAlign=Paint.Align.CENTER
-        ink.color=0xff49645f.toInt()
+        ink.color=rulerColor
         val step=listOf(5,10,20,50,100,200,500,1000,2000,5000,10000,15000,30000,60000,120000,300000,600000,1800000,3600000,10800000,43200000,86400000)
             .firstOrNull{it>=sizeMs*78*scale/span} ?: duration
         var tick=(origin/step).toInt()*step

@@ -34,7 +34,43 @@ class AppUpdates(private val activity: ComponentActivity) {
     private val pm = activity.packageManager
     private val installed = pm.getPackageInfo(activity.packageName, PackageManager.GET_SIGNATURES)
     private val directory = File(activity.cacheDir, "updates")
-    private data class Release(val code: Int, val name: String, val hash: String, val size: Long)
+    private val production = activity.packageName == "com.example.xgif"
+    private val details = Button(activity).apply { visibility = android.view.View.GONE }
+    private data class Release(val code: Int, val name: String, val hash: String, val size: Long,
+                               val notes: String) {
+        val content get() = notes.ifBlank { "此版本未提供更新內容，或暫時無法載入。" }
+    }
+
+    // Older update.json manifests have no notes. Fetch only the matching public tag,
+    // independently of the authenticated APK identity and without following redirects.
+    private fun fetchNotes(version: String): String {
+        val endpoint = "https://api.github.com/repos/Friendly1580/XGif/releases/tags/v$version"
+        val c = URL(endpoint).openConnection() as HttpsURLConnection
+        return try {
+            c.connectTimeout = 3500
+            c.readTimeout = 4000
+            c.instanceFollowRedirects = false
+            c.setRequestProperty("User-Agent","XGif-Android")
+            if (c.responseCode != 200) return ""
+            val json = c.inputStream.bufferedReader().use { reader ->
+                val buffer = CharArray(131072)
+                var n = 0
+                while (n < buffer.size) {
+                    val count = reader.read(buffer,n,buffer.size-n)
+                    if (count < 0) break
+                    n += count
+                }
+                if (n == buffer.size) return ""
+                JSONObject(String(buffer,0,n))
+            }
+            ReleaseNotes.forTag(version,json.optString("tag_name"),json.opt("body") as? String ?: "")
+        } finally { c.disconnect() }
+    }
+
+    private fun showNotes(title: String, content: String) {
+        AlertDialog.Builder(activity).setTitle(title).setMessage(content)
+            .setPositiveButton("知道了",null).show()
+    }
     private var pending: Release? = null
 
     // Keep "Later" across rotations, but allow a new prompt on the next launch.
@@ -56,7 +92,7 @@ class AppUpdates(private val activity: ComponentActivity) {
                 }
                 dialog = AlertDialog.Builder(activity)
                     .setTitle("發現新版 XGIF v${release.name}")
-                    .setMessage("目前版本：v${installed.versionName}\n下載大小：約 ${(release.size + 1048575) / 1048576} MB\n\n要現在下載並安裝嗎？")
+                    .setMessage("目前版本：v${installed.versionName}\n下載大小：約 ${(release.size + 1048575) / 1048576} MB\n\n更新內容\n${release.content}\n\n要現在下載並安裝嗎？")
                     .setPositiveButton("立即更新") { _, _ ->
                         if (pending === release && action.isEnabled) install(release)
                     }
@@ -98,17 +134,25 @@ class AppUpdates(private val activity: ComponentActivity) {
         status.accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE
         status.visibility = android.view.View.GONE
         root.addView(row)
-        root.addView(auto)
+        if (!production) {
+            root.addView(Button(activity).apply {
+                text = "查看本輪更新內容"
+                setOnClickListener { showNotes("XGIF 測試版 v${installed.versionName}", ReleaseNotes.roundFive) }
+            },-1,-2)
+            manual.text = "查閱正式版"
+        } else root.addView(auto)
         root.addView(status)
         root.addView(progress,-1,-2)
         root.addView(action)
-        if (auto.isChecked) checkLatest(automatic = true)
+        root.addView(details,-1,-2)
+        if (production && auto.isChecked) checkLatest(automatic = true)
     }
 
     private fun checkLatest(automatic: Boolean = false) {
         if (!manual.isEnabled) return
         manual.isEnabled = false
         pending = null
+        details.visibility = android.view.View.GONE
         action.visibility = android.view.View.GONE
         status.visibility = android.view.View.VISIBLE
         status.text = "正在檢查 XGIF 更新…"
@@ -129,21 +173,40 @@ class AppUpdates(private val activity: ComponentActivity) {
                         }
                         val json = JSONObject(raw)
                         Release(json.getInt("versionCode"), json.getString("versionName"),
-                            json.getString("sha256"), json.getLong("size")).also {
+                            json.getString("sha256"), json.getLong("size"),
+                            ReleaseNotes.clean(json.opt("notes") as? String ?: "")).also {
                             require(it.name.matches(Regex("[0-9]+([.][0-9]+){1,3}")))
                             require(it.hash.matches(Regex("[a-f0-9]{64}")) && it.size in 1L..536870912L)
                         }
                     }
                 }
-                if (release.code > installed.versionCode) {
-                    pending = release
-                    status.text = "發現新版 XGIF " + release.name + "（" + ((release.size + 1048575) / 1048576) + " MB）"
-                    action.visibility = android.view.View.VISIBLE
-                    if (automatic) promptWhenVisible(release)
-                } else {
-                    status.text = "XGIF " + installed.versionName + " 已是最新版本"
-                    withContext(Dispatchers.IO) { directory.listFiles()?.filter { it.name.endsWith(".apk") }?.forEach { it.delete() } }
+                if (!automatic || release.code > installed.versionCode) {
+                    val notes = if (release.notes.isNotBlank()) release.notes else {
+                        try {
+                            withContext(Dispatchers.IO) { fetchNotes(release.name) }
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { "" }
+                    }
+                    details.text = "查看正式版 v${release.name} 更新內容"
+                    details.setOnClickListener {
+                        showNotes("XGIF v${release.name}",notes.ifBlank { release.content })
+                    }
+                    details.visibility = android.view.View.VISIBLE
+                    if (!production) {
+                        status.text = "最新正式版：v${release.name}。此測試版獨立安裝。"
+                        return@launch
+                    }
+                    if (ReleaseNotes.allowInstall(activity.packageName,installed.versionCode,release.code)) {
+                        val next = release.copy(notes=notes)
+                        pending = next
+                        status.text = "發現新版 XGIF " + release.name + "（" + ((release.size + 1048575) / 1048576) + " MB）"
+                        action.visibility = android.view.View.VISIBLE
+                        if (automatic) promptWhenVisible(next)
+                        return@launch
+                    }
                 }
+                status.text = "XGIF " + installed.versionName + " 已是最新版本"
+                withContext(Dispatchers.IO) { directory.listFiles()?.filter { it.name.endsWith(".apk") }?.forEach { it.delete() } }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { status.text = "暫時無法檢查 App 更新，可繼續使用。" }
             finally { manual.isEnabled = true }
@@ -151,6 +214,7 @@ class AppUpdates(private val activity: ComponentActivity) {
     }
 
     private fun install(release: Release) {
+        if (!ReleaseNotes.allowInstall(activity.packageName,installed.versionCode,release.code)) return
         (status.parent as? android.view.View)?.visibility = android.view.View.VISIBLE
         status.post { status.requestRectangleOnScreen(android.graphics.Rect(0,0,status.width,status.height + 160)) }
         if (!pm.canRequestPackageInstalls()) {

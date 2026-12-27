@@ -13,7 +13,7 @@ internal class FocusEditor(
 ) {
     private val host get()=a.findViewById<FrameLayout>(android.R.id.content)
     private val layout=LinearLayout(a).apply{
-        setBackgroundColor(0xfff5f8f8.toInt())
+        setBackgroundColor(ThemeMode.page(a))
         isClickable=true
         isFocusableInTouchMode=true
     }

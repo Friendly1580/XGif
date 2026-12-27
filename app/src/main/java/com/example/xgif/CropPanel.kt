@@ -13,7 +13,7 @@ class CropPanel(ctx: Context) : View(ctx) {
     private val paint=Paint(Paint.ANTI_ALIAS_FLAG)
     private val panel=LinearLayout(ctx).apply { orientation=LinearLayout.VERTICAL }
     private val toggle=Button(ctx)
-    private val summary=TextView(ctx).apply { textSize=13f; setTextColor(0xff14564c.toInt()) }
+    private val summary=TextView(ctx).apply { textSize=13f; setTextColor(ThemeMode.accent(ctx)) }
     private val viewport=CropViewport()
     private var layers=listOf<View>()
     private val presets=mutableListOf<Button>()
@@ -210,8 +210,8 @@ class CropPanel(ctx: Context) : View(ctx) {
 
     private fun mark(b:Button,chosen:Boolean) {
         b.backgroundTintList=android.content.res.ColorStateList.valueOf(
-            if(chosen) 0xff155e50.toInt() else 0xffeaf2f0.toInt())
-        b.setTextColor(if(chosen) Color.WHITE else 0xff164b42.toInt())
+            ThemeMode.button(context,chosen))
+        b.setTextColor(ThemeMode.buttonText(context,chosen))
         b.isSelected=chosen
     }
     private fun refresh() {

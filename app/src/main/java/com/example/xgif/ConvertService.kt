@@ -13,13 +13,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.util.UUID
 
-data class TaskState(val busy: Boolean = false, val message: String = "貼上影片連結，選擇資料夾即可開始。", val result: Uri? = null, val mime: String = "image/gif", val previewId:String?=null, val loops:Int=0)
+data class TaskState(val busy: Boolean = false, val message: String = "貼上影片連結或匯入手機影片，選擇資料夾即可開始。", val result: Uri? = null, val mime: String = "image/gif", val previewId:String?=null, val loops:Int=0)
 
 class ConvertService : Service() {
     companion object {
         val state=MutableStateFlow(TaskState())
         @Volatile private var draft:Draft?=null
-        private var download:Download?=null
+        @Volatile private var download:Download?=null
+        fun forgetCache(){
+            check(!state.value.busy)
+            download=null
+            draft=null
+            if(state.value.previewId!=null)state.value=TaskState()
+        }
         fun previewFile(id:String)=draft?.takeIf{it.id==id}?.output?.file?.takeIf{it.isFile}
     }
     private data class SourceKey(val url:String,val index:Int,val format:String?)
@@ -27,12 +33,20 @@ class ConvertService : Service() {
     private data class Draft(val id:String,val key:RenderKey,val output:GifOutput)
     private data class Download(val key:SourceKey,val file:File,val time:Long)
 
-    private fun saveMedia(file:File,folder:DocumentFile,index:Int,video:Boolean,summary:String=""){
+    private val notifications by lazy { TaskNotifications(this) }
+    private var result=TaskState()
+    private fun report(message:String) {
+        state.value=TaskState(true,message)
+        notifications.update(message)
+    }
+
+    private fun saveMedia(file:File,folder:DocumentFile,index:Int,video:Boolean,intent:Intent,summary:String=""){
         val ext=if(video)"mp4" else "gif"
         val mime=if(video)"video/mp4" else "image/gif"
-        val filename="XGif_${index}_${System.currentTimeMillis()}.$ext"
-        state.value=TaskState(true,"正在保存至選定資料夾…")
-        val doc=folder.createFile(mime,filename) ?: error("無法建立 $ext 檔案。")
+        val filename=Outputs.name(intent.getStringExtra("filename").orEmpty(),
+            "XGIF_${index}_${System.currentTimeMillis()}.$ext",video)
+        report("正在保存至選定資料夾…")
+        val doc=Outputs.create(folder,mime,filename,applicationContext)
         try{
             val output=contentResolver.openOutputStream(doc.uri,"w") ?: error("無法開啟保存位置。")
             output.use{out->file.inputStream().use{check(it.copyTo(out)==file.length()){"檔案未完整寫入。"}}}
@@ -40,7 +54,9 @@ class ConvertService : Service() {
             runCatching{doc.delete()}
             throw e
         }
-        state.value=TaskState(message="已保存：$filename\n"+summary.ifEmpty{GifPlan.mb(file.length())},result=doc.uri,mime=mime)
+        val actual=runCatching{doc.name}.getOrNull() ?: filename
+        runCatching { Outputs.record(applicationContext,doc.uri,mime,actual,file.length()) }
+        result=TaskState(message="已保存：$actual\n"+summary.ifEmpty{GifPlan.mb(file.length())},result=doc.uri,mime=mime)
     }
 
     private fun folderFor(intent:Intent):DocumentFile {
@@ -52,9 +68,9 @@ class ConvertService : Service() {
 
     private fun showOrSave(d:Draft,intent:Intent){
         if(intent.getStringExtra("gifAction")=="preview"){
-            state.value=TaskState(message=d.output.summary,previewId=d.id,loops=d.key.plan.loops)
+            result=TaskState(message=d.output.summary,previewId=d.id,loops=d.key.plan.loops)
         }else{
-            saveMedia(d.output.file,folderFor(intent),d.key.source.index,false,d.output.summary)
+            saveMedia(d.output.file,folderFor(intent),d.key.source.index,false,intent,d.output.summary)
         }
     }
 
@@ -67,17 +83,18 @@ class ConvertService : Service() {
         }
     }
 
-    private suspend fun renderGif(intent:Intent,dir:File,key:RenderKey,request:YoutubeDLRequest){
+    private suspend fun renderGif(intent:Intent,dir:File,key:RenderKey,request:YoutubeDLRequest?,local:File?){
         val estimate=intent.getStringExtra("gifAction")=="estimate"
         val cached=download?.takeIf{it.key==key.source && it.file.isFile && System.currentTimeMillis()-it.time in 0..900000L}
-        val input=if(cached!=null) cached.file else {
+        val input=local ?: if(cached!=null) cached.file else {
+            requireNotNull(request)
             SharedVideo.checkHost(key.source.url)
             download?.file?.delete()
             download=null
-            state.value=TaskState(true,"正在下載 GIF 來源影片…")
+            report("正在下載 GIF 來源影片…")
             processId=UUID.randomUUID().toString()
             YoutubeDL.getInstance().execute(request,processId,false){pct,_,_->
-                if(pct>=0) state.value=TaskState(true,"正在下載影片：${pct.toInt().coerceIn(0,100)}%")
+                if(pct>=0) report("正在下載影片：${pct.toInt().coerceIn(0,100)}%")
             }
             processId=null
             val original=dir.listFiles()?.singleOrNull{it.isFile && it.name.startsWith("clip.") && it.extension !in listOf("part","ytdl","temp")}
@@ -91,10 +108,10 @@ class ConvertService : Service() {
         val packages=File(noBackupFilesDir,"youtubedl-android/packages")
         val libs=listOf("python","ffmpeg","aria2c").joinToString(":"){File(packages,"$it/usr/lib").absolutePath}
         val binary=File(applicationInfo.nativeLibraryDir,"libffmpeg.so")
-        val renderer=GifRender(binary,libs,dir){state.value=TaskState(true,it)}
+        val renderer=GifRender(binary,libs,dir){report(it)}
         val output=renderer.render(input,key.lo,key.hi,key.crop,key.plan,estimate)
         if(estimate){
-            state.value=TaskState(message=output.summary)
+            result=TaskState(message=output.summary)
             return
         }
         val id=UUID.randomUUID().toString()
@@ -114,17 +131,12 @@ class ConvertService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) { stopSelf(); return START_NOT_STICKY }
         if (state.value.busy) return START_NOT_STICKY
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel("conversion", "影片下載與 GIF 轉換", NotificationManager.IMPORTANCE_LOW))
-        val pending = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        startForeground(1, Notification.Builder(this, "conversion")
-            .setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle("XGIF")
-            .setContentText("正在處理，完成後請回到 App 查看結果。")
-            .setContentIntent(pending).setOngoing(true).build())
-        state.value = TaskState(true, "正在初始化引擎…")
+        notifications.start()
+        report("正在準備…")
         wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "xgif:convert").apply { acquire(30 * 60 * 1000L) }
         scope.launch {
-            val dir = File(cacheDir, "job-${UUID.randomUUID()}")
+            val dir=File(cacheDir,"job-${UUID.randomUUID()}")
+            var step="保存預覽"
             try {
                 cleanup()
                 if(intent.getStringExtra("gifAction")=="save"){
@@ -133,73 +145,63 @@ class ConvertService : Service() {
                     showOrSave(d,intent)
                     return@launch
                 }
-                check(dir.mkdirs()) { "無法建立暫存目錄。" }
+                check(dir.mkdirs()){"無法建立暫存目錄。"}
+                val updating=intent.getBooleanExtra("update",false)
+                val videoOnly=intent.getBooleanExtra("videoOnly",false)
+                val trim=intent.getBooleanExtra("trim",false)
+                val localName=intent.getStringExtra("local")
+                step=when{
+                    updating->"引擎更新"
+                    localName!=null->if(videoOnly)"手機影片 · MP4" else "手機影片 · GIF"
+                    videoOnly->"網上影片 · MP4"
+                    else->"網上影片 · GIF"
+                }
+                val local=localName?.let{LocalVideo.requireFile(cacheDir,File(it))}
+                val lo=intent.getIntExtra("startMs",0)
+                val hi=intent.getIntExtra("endMs",10000)
+                require(lo>=0 && hi in (lo+1)..86400000 && (videoOnly || hi-lo<=60000))
+                val crop=CropBox.read(intent.getFloatArrayExtra("cropBox"))
+                if(local!=null && videoOnly){
+                    val folder=folderFor(intent)
+                    report(if(trim)"正在匯出手機影片片段…" else "正在匯出完整 MP4…")
+                    val media=cropClip(applicationContext,local,if(trim)crop ?: CropBox() else CropBox(),
+                        File(dir,"local.mp4"),if(trim)lo to hi else null)
+                    saveMp4(media,folder,1,intent)
+                    return@launch
+                }
                 engineLock.lock()
                 try {
-                YoutubeDL.getInstance().init(applicationContext)
-                FFmpeg.getInstance().init(applicationContext)
-                // 轉換前嘗試更新；更新失敗時，繼續使用現有引擎。
-if (!intent.getBooleanExtra("update", false) && (intent.getBooleanExtra("videoOnly",false) || download==null)) {
-    state.value = TaskState(
-        true,
-        "正在檢查並更新 yt-dlp 引擎…"
-    )
-
-    try {
-        val updateResult = YoutubeDL.getInstance().updateYoutubeDL(
-            applicationContext,
-            YoutubeDL.UpdateChannel.STABLE
-        )
-
-        check(updateResult != null) {
-            "引擎更新未完成"
-        }
-    } catch (e: kotlinx.coroutines.CancellationException) {
-        // 保留正常的工作取消行為。
-        throw e
-    } catch (e: Exception) {
-        state.value = TaskState(
-            true,
-            "引擎更新失敗，繼續使用現有版本處理…"
-        )
-    }
-}
-                if (intent.getBooleanExtra("update", false)) {
-                    state.value = TaskState(true, "正在更新擷取引擎…")
-                    YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
-                    state.value = TaskState(message = "擷取引擎已更新，可以再次嘗試轉換。")
-                } else {
-                    val url = SharedVideo.normalize(intent.getStringExtra("url").orEmpty())
-                    if(intent.getBooleanExtra("videoOnly",false)) SharedVideo.checkHost(url)
-                    val index = intent.getIntExtra("index", 1).also { require(it in 1..4) }
-                    val request = YoutubeDLRequest(url)
-                    request.addOption("--no-config")
-                    request.addOption("--no-playlist")
-                    request.addOption("--playlist-items", index.toString())
-                    request.addOption("--socket-timeout", "20")
-                    request.addOption("--retries", "3")
-                    request.addOption("--fragment-retries", "3")
-                    request.addOption("-o", File(dir, "clip.%(ext)s").absolutePath)
-                    val videoOnly = intent.getBooleanExtra("videoOnly", false)
-                    val crop = CropBox.read(intent.getFloatArrayExtra("cropBox"))
-                    val trim = intent.getBooleanExtra("trim", false)
-                    val lo = intent.getIntExtra("startMs", 0)
-                    val hi = intent.getIntExtra("endMs", 10000)
-                    require(lo >= 0 && hi in (lo+1)..86400000 && (videoOnly || hi-lo <= 60000))
-                    val start = SharedVideo.time(lo)
-                    val chosen = intent.getStringExtra("formatId")?.let {
-                        SharedVideo.format(it, intent.getBooleanExtra("silent",false), videoOnly)
+                    YoutubeDL.getInstance().init(applicationContext)
+                    FFmpeg.getInstance().init(applicationContext)
+                    if(updating) {
+                        report("正在更新擷取引擎…")
+                        YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
+                        result=TaskState(message="擷取引擎已更新，可以再次嘗試轉換。")
+                        return@launch
                     }
-                    if (videoOnly) {
-                        request.addOption("-f", chosen ?: "b[ext=mp4][protocol=https]/bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv[ext=mp4]/bv*+ba/b")
-                        if (trim) {
-                            request.addOption("--download-sections", "*$start-" + SharedVideo.time(hi))
-                            request.addOption("--force-keyframes-at-cuts")
-                        }
-                        request.addOption("--recode-video", "mp4")
-                        request.addOption("--merge-output-format", "mp4")
-                        request.addOption("--abort-on-unavailable-fragments")
-                    } else {
+                    if(local==null && (videoOnly || download==null)) {
+                        report("正在檢查並更新 yt-dlp 引擎…")
+                        try {
+                            check(YoutubeDL.getInstance().updateYoutubeDL(applicationContext,YoutubeDL.UpdateChannel.STABLE)!=null)
+                        } catch(e:CancellationException){throw e}
+                        catch(_:Exception){report("引擎更新失敗，繼續使用現有版本處理…")}
+                    }
+                    val index=if(local!=null)1 else intent.getIntExtra("index",1).also{require(it in 1..4)}
+                    val url=local?.absolutePath ?: SharedVideo.normalize(intent.getStringExtra("url").orEmpty())
+                    val chosen=if(local!=null)null else intent.getStringExtra("formatId")?.let {
+                        SharedVideo.format(it,intent.getBooleanExtra("silent",false),videoOnly)
+                    }
+                    val request=if(local!=null) null else YoutubeDLRequest(url).apply{
+                        addOption("--no-config")
+                        addOption("--no-playlist")
+                        addOption("--playlist-items",index.toString())
+                        addOption("--socket-timeout","20")
+                        addOption("--retries","3")
+                        addOption("--fragment-retries","3")
+                        addOption("-o",File(dir,"clip.%(ext)s").absolutePath)
+                        addOption("--abort-on-unavailable-fragments")
+                    }
+                    if(!videoOnly){
                         val plan=GifPlan(GifQuality(intent.getIntExtra("width",480),intent.getIntExtra("colors",256),
                             intent.getIntExtra("quality",0)),intent.getIntExtra("fps",24),
                             intent.getIntExtra("direction",0),intent.getIntExtra("loops",0),
@@ -209,18 +211,26 @@ if (!intent.getBooleanExtra("update", false) && (intent.getBooleanExtra("videoOn
                         if(previous!=null && previous.key==key && previous.output.file.isFile && intent.getStringExtra("gifAction")!="estimate"){
                             showOrSave(previous,intent)
                         }else{
-                            request.addOption("--max-filesize","200M")
-                            request.addOption("-f",chosen ?: "bv*[ext=mp4]/bv*")
-                            request.addOption("--abort-on-unavailable-fragments")
-                            renderGif(intent,dir,key,request)
+                            request?.addOption("--max-filesize","200M")
+                            request?.addOption("-f",chosen ?: "bv*[ext=mp4]/bv*")
+                            renderGif(intent,dir,key,request,local)
                         }
                         return@launch
                     }
+                    requireNotNull(request)
+                    SharedVideo.checkHost(url)
+                    request.addOption("-f", chosen ?: "b[ext=mp4][protocol=https]/bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv[ext=mp4]/bv*+ba/b")
+                    if(trim){
+                        request.addOption("--download-sections","*${SharedVideo.time(lo)}-${SharedVideo.time(hi)}")
+                        request.addOption("--force-keyframes-at-cuts")
+                    }
+                    request.addOption("--recode-video","mp4")
+                    request.addOption("--merge-output-format","mp4")
                     val folder=folderFor(intent)
-                    state.value=TaskState(true,"正在解析及下載第 $index 段影片…")
+                    report("正在解析及下載第 $index 段影片…")
                     processId=UUID.randomUUID().toString()
                     YoutubeDL.getInstance().execute(request,processId,false){pct,_,_->
-                        state.value=TaskState(true,when{
+                        report(when{
                             pct>=100->"正在整理 MP4 影片…"
                             pct>=0->"正在下載影片：${pct.toInt().coerceIn(0,100)}%"
                             else->"正在解析影片…"
@@ -228,27 +238,36 @@ if (!intent.getBooleanExtra("update", false) && (intent.getBooleanExtra("videoOn
                     }
                     val original=File(dir,"clip.mp4")
                     val media=if(trim && crop!=null && original.isFile){
-                        state.value=TaskState(true,"正在裁切 MP4 畫面…")
+                        report("正在裁切 MP4 畫面…")
                         cropClip(applicationContext,original,crop)
                     }else original
-                    check(media.isFile && media.length()>32){"沒有取得完整 MP4，請確認影片序號及貼文內容。"}
-                    val header=ByteArray(12)
-                    java.io.DataInputStream(media.inputStream()).use{it.readFully(header)}
-                    check(String(header,4,4,Charsets.US_ASCII)=="ftyp"){"下載結果不是有效的 MP4。"}
-                    saveMedia(media,folder,index,true)
-                }
+                    saveMp4(media,folder,index,intent)
                 } finally { engineLock.unlock() }
-            } catch (e: Exception) {
-                state.value = TaskState(message = "處理失敗：${e.message?.take(1200) ?: "未知錯誤"}\n\n請確認網絡、剩餘空間、貼文是否公開且含有影片。若平台更新了介面，可按「更新擷取引擎」後重試。需要登入的貼文不支援。")
-            } finally {
+            }catch(e:CancellationException){
+                result=TaskState(message="處理已取消。")
+                throw e
+            }catch(e:Exception){
+                val reason=Diagnostics.log(applicationContext,step,e)
+                result=TaskState(message="處理失敗：$step\n$reason")
+            }finally{
                 dir.deleteRecursively()
-                processId = null
-                wake?.let { if (it.isHeld) it.release() }
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                processId=null
+                withContext(NonCancellable+Dispatchers.Main){
+                    wake?.let{if(it.isHeld)it.release()}
+                    notifications.finish(result)
+                    state.value=result
+                    stopSelf()
+                }
             }
         }
         return START_NOT_STICKY
+    }
+    private fun saveMp4(media:File,folder:DocumentFile,index:Int,intent:Intent){
+        check(media.isFile && media.length()>32){"沒有取得完整 MP4。"}
+        val header=ByteArray(12)
+        java.io.DataInputStream(media.inputStream()).use{it.readFully(header)}
+        check(String(header,4,4,Charsets.US_ASCII)=="ftyp"){"下載結果不是有效的 MP4。"}
+        saveMedia(media,folder,index,true,intent)
     }
     override fun onDestroy() {
         processId?.let { runCatching { YoutubeDL.getInstance().destroyProcessById(it) } }

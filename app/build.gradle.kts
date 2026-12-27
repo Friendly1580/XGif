@@ -14,8 +14,8 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
     buildTypes.getByName("debug") {
-        applicationIdSuffix = ".crop193r4"
-        versionNameSuffix = "-R4"
+        applicationIdSuffix = ".tools193r5"
+        versionNameSuffix = "-R5"
     }
     val signingPath = System.getenv("XGIF_SIGNING_FILE")
     if (!signingPath.isNullOrBlank()) {

@@ -15,14 +15,35 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.*
+import android.app.AlertDialog
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     private var mode = 0
+    private val remembered by lazy { ExportPrefs(this) }
+    private lateinit var filename:EditText
+    private var clearing=false
+    private var submitting=false
+    private fun busy()=clearing || submitting || ConvertService.state.value.busy || picker.importing
+    private val selectVideo=registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri->
+        if(uri!=null && !busy())picker.importVideo(uri)
+    }
+    private fun enter(intent:Intent) {
+        startForegroundService(intent)
+        submitting=true
+        status.postDelayed({submitting=false},1500)
+    }
+    private fun outputName(mp4:Boolean):String {
+        val raw=filename.text.toString()
+        Outputs.name(raw,"XGIF",mp4)
+        return raw
+    }
     private lateinit var gifOptions:GifOptions
     private var shown:String?=null
     private var pendingSave:String?=null
     private fun savePreview(id:String){
+        if(busy())return
         val tree=folder
         if(tree==null){
             pendingSave=id
@@ -30,7 +51,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         try{
-            startForegroundService(Intent(this,ConvertService::class.java)
+            enter(Intent(this,ConvertService::class.java)
+                .putExtra("filename",outputName(false))
                 .putExtra("tree",tree.toString()).putExtra("gifAction","save").putExtra("previewId",id))
         }catch(e:Exception){status.text=e.message}
     }
@@ -39,9 +61,9 @@ class MainActivity : ComponentActivity() {
         cornerRadius = dp(radius).toFloat()
     }
     private fun paintButton(b: Button, primary: Boolean) {
-        val bg = if(primary) 0xff106859.toInt() else 0xffe9f3f2.toInt()
+        val bg = ThemeMode.button(this,primary)
         b.background = android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x24000000),round(bg,12),null)
-        b.setTextColor(if(primary) Color.WHITE else 0xff14564c.toInt())
+        b.setTextColor(ThemeMode.buttonText(this,primary))
         b.isAllCaps = false
         b.minHeight = dp(46)
         b.stateListAnimator = null
@@ -52,7 +74,7 @@ class MainActivity : ComponentActivity() {
             (view.layoutParams as? LinearLayout.LayoutParams)?.setMargins(dp(2),dp(4),dp(2),dp(4))
         }
         if (view is SeekBar) {
-            val tint = android.content.res.ColorStateList.valueOf(0xff106859.toInt())
+            val tint = android.content.res.ColorStateList.valueOf(ThemeMode.accent(this))
             view.thumbTintList = tint
             view.progressTintList = tint
         }
@@ -94,16 +116,18 @@ class MainActivity : ComponentActivity() {
         }
     }
     override fun onCreate(savedInstanceState: Bundle?) {
+        ThemeMode.apply(this)
         super.onCreate(savedInstanceState)
+        val defaults=savedInstanceState ?: remembered.read()
         pendingSave=savedInstanceState?.getString("pendingSave")
         folder = prefs.getString("folder", null)?.let(Uri::parse)
         val scroll = ScrollView(this)
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(14), dp(12), dp(24))
-            setBackgroundColor(Color.rgb(239,244,246))
+            setBackgroundColor(ThemeMode.page(this@MainActivity))
         }
-        scroll.setBackgroundColor(Color.rgb(239,244,246))
+        scroll.setBackgroundColor(ThemeMode.page(this@MainActivity))
         scroll.addView(root)
         setContentView(scroll)
         scroll.setOnApplyWindowInsetsListener { view, insets ->
@@ -114,7 +138,7 @@ class MainActivity : ComponentActivity() {
         val page = root
         fun card(): LinearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = round(0xffffffff.toInt(),20)
+            background = round(ThemeMode.card(context),20)
             setPadding(dp(14),dp(12),dp(14),dp(12))
             page.addView(this,LinearLayout.LayoutParams(-1,-2).apply { bottomMargin = dp(12) })
         }
@@ -125,18 +149,32 @@ class MainActivity : ComponentActivity() {
         fun flex() = LinearLayout.LayoutParams(0,-2,1f)
         val head = row()
         head.addView(TextView(this).apply {
-            text = "XGIF"; textSize = 31f; setTextColor(0xff12243b.toInt()); setTypeface(null,1)
+            text = "XGIF"; textSize = 31f; setTextColor(ThemeMode.text(context)); setTypeface(null,1)
             setPadding(dp(4),0,0,dp(10))
         },flex())
+        head.addView(Button(this).apply{
+            text="紀錄"
+            contentDescription="下載與匯出紀錄"
+            minWidth=0;minimumWidth=0
+            setOnClickListener{Outputs.history(this@MainActivity)}
+        },dp(62),-2)
         val gear = Button(this).apply { text = "設定與更新" }
         head.addView(gear)
         val settings = card()
         settings.visibility = View.GONE
         gear.setOnClickListener { settings.visibility = if(settings.visibility == View.GONE) View.VISIBLE else View.GONE }
+        ThemeMode.attach(this,settings)
+        settings.addView(CheckBox(this).apply{
+            text="記住輸出模式及 GIF 設定"
+            isChecked=remembered.enabled
+            setOnCheckedChangeListener{_,checked->remembered.enabled=checked}
+        })
         AppUpdates(this).attach(settings)
         root = settings
+        button("管理快取"){ manageCache() }
+        button("錯誤診斷"){ Diagnostics.show(this) }
         button("更新擷取引擎") { begin(true) }
-        label("僅支援可公開存取的影片。登入或受限制內容可能無法擷取。",13f)
+        label("網上影片須可公開存取。手機影片可離線剪輯，每個檔案最多 2 GiB。",13f)
         root = card()
         val source = row()
         url = EditText(this).apply {
@@ -156,6 +194,19 @@ class MainActivity : ComponentActivity() {
                 if (clip != null && clip.itemCount > 0) url.setText(clip.getItemAt(0).coerceToText(this@MainActivity))
             }
         })
+        val localActions=row()
+        val loadVideo=Button(this).apply{
+            text="匯入手機影片"
+            setOnClickListener{if(!busy())selectVideo.launch(arrayOf("video/*"))}
+            controls.add(this)
+        }
+        val leaveVideo=Button(this).apply{
+            visibility=View.GONE
+            setOnClickListener { if(!clearing && !submitting && !ConvertService.state.value.busy)picker.clearImport() }
+            controls.add(this)
+        }
+        localActions.addView(loadVideo,flex())
+        localActions.addView(leaveVideo,flex())
         val multi = row()
         multi.addView(TextView(this).apply { text = "貼文影片序號" },flex())
         index = Spinner(this).apply {
@@ -186,13 +237,13 @@ class MainActivity : ComponentActivity() {
         val gif = card()
         root = gif
         label("GIF 設定  ·  最長 60 秒",16f)
-        width = numberSlider("寬度",100,720,savedInstanceState?.getInt("gifWidthValue",480) ?: 480,"px")
+        width = numberSlider("寬度",100,720,defaults.getInt("gifWidthValue",480),"px")
         val fpsGroup=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
         gif.addView(fpsGroup)
         root=fpsGroup
-        fps = numberSlider("播放幀率",1,50,savedInstanceState?.getInt("gifFpsValue",24) ?: 24,"FPS")
+        fps = numberSlider("播放幀率",1,50,defaults.getInt("gifFpsValue",24),"FPS")
         root=gif
-        gifOptions=GifOptions(gif,controls,fpsGroup,savedInstanceState)
+        gifOptions=GifOptions(gif,controls,fpsGroup,defaults)
         val actions=row()
         fun gifButton(title:String,action:String){
             val b=Button(this).apply{
@@ -206,6 +257,15 @@ class MainActivity : ComponentActivity() {
         gifButton("預覽 GIF","preview")
         val feedback=label("",13f).apply{visibility=View.GONE}
         root = card()
+        filename=EditText(this).apply{
+            setSingleLine()
+            inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            textSize=15f
+            contentDescription="自訂輸出檔名"
+            setText(savedInstanceState?.getString("filename").orEmpty())
+            controls.add(this)
+        }
+        root.addView(filename,-1,-2)
         folderText = label("",13f).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE }
         showFolder()
         button("選擇保存位置") { chooseFolder.launch(folder) }
@@ -224,6 +284,16 @@ class MainActivity : ComponentActivity() {
                 tabs.addView(this,flex())
             }
         }
+        fun labels(){
+            val local=picker.imported!=null
+            leaveVideo.visibility=if(local || picker.importing)View.VISIBLE else View.GONE
+            leaveVideo.text=if(picker.importing)"取消匯入" else "移除影片"
+            loadVideo.text=if(local)"更換影片" else "匯入手機影片"
+            loadVideo.isEnabled=!busy()
+            filename.hint="檔名（留空自動命名）"+if(mode==0)".gif" else ".mp4"
+            export.text=listOf("匯出 GIF","匯出 MP4 片段",if(local)"匯出完整 MP4" else "下載完整 MP4")[mode]
+        }
+        picker.onImportChanged={labels()}
         fun select(n: Int) {
             mode = n
             choices.forEachIndexed { i,b ->
@@ -233,7 +303,7 @@ class MainActivity : ComponentActivity() {
             picker.mode(n==2)
             times.visibility = if(n==2) View.GONE else View.VISIBLE
             gif.visibility = if(n==0) View.VISIBLE else View.GONE
-            export.text = listOf("匯出 GIF","匯出 MP4 片段","下載完整 MP4")[n]
+            labels()
         }
         choices.forEachIndexed { i,b -> b.setOnClickListener { select(i) } }
         progress = ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true; visibility = View.GONE }
@@ -245,23 +315,30 @@ class MainActivity : ComponentActivity() {
                 result?.let { uri ->
                     try {
                         startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, resultMime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                    } catch (_: ActivityNotFoundException) { status.text = "手機沒有可開啟此檔案的應用程式，請從檔案管理器查看。" }
+                    } catch (_: Exception) { status.text = "請確認檔案仍在原資料夾，並有開啟檔案的權限。" }
                 }
             }
         }
         root.addView(open)
+        val share=button("分享已保存的檔案"){result?.let{Outputs.share(this,it,resultMime)}}
+        share.visibility=View.GONE
+        val inspect=button("查看錯誤診斷"){Diagnostics.show(this)}
+        inspect.visibility=View.GONE
         style(page)
         paintButton(export,true)
         savedInstanceState?.let { picker.crop.restore(it) }
-        select(savedInstanceState?.getInt("mode") ?: 0)
+        select(defaults.getInt("mode",0).coerceIn(0,2))
+        savedInstanceState?.getString("import")?.let{picker.restoreImport(File(it))}
         consumeShare(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 ConvertService.state.collect { state ->
+                    if(state.busy)submitting=false
                     controls.forEach { it.isEnabled = !state.busy }
                     picker.busy(state.busy)
+                    labels()
                     progress.visibility = if (state.busy) View.VISIBLE else View.GONE
-                    val percent = Regex("([0-9]{1,3})%").find(state.message)?.groupValues?.get(1)?.toIntOrNull()
+                    val percent=TaskTools.progress(state.message)
                     progress.isIndeterminate = percent == null
                     if (percent != null) progress.progress = percent
                     status.text = state.message
@@ -280,6 +357,8 @@ class MainActivity : ComponentActivity() {
                     resultMime = state.mime
                     open.text = if (state.mime == "video/mp4") "播放已保存的影片" else "開啟已保存的 GIF"
                     open.visibility = if (result != null) View.VISIBLE else View.GONE
+                    share.visibility=open.visibility
+                    inspect.visibility=if(state.message.startsWith("處理失敗"))View.VISIBLE else View.GONE
                 }
             }
         }
@@ -289,19 +368,24 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun begin(update: Boolean, videoOnly: Boolean = false, trim: Boolean = false, gifAction:String="export") {
-        if (ConvertService.state.value.busy) return
+        if(busy()){
+            if(picker.importing) Toast.makeText(this,"請等候影片匯入完成",Toast.LENGTH_SHORT).show()
+            return
+        }
         try {
             val intent = Intent(this, ConvertService::class.java).putExtra("update", update)
             if (!update) {
-                val normalized = SharedVideo.normalize(url.text.toString())
+                val local=picker.imported
+                if(local==null)intent.putExtra("url",SharedVideo.normalize(url.text.toString()))
+                else intent.putExtra("local",local.absolutePath)
                 if(gifAction=="export"){
                     val tree=folder ?: error("請先選擇保存資料夾。")
-                    intent.putExtra("tree",tree.toString())
+                    intent.putExtra("tree",tree.toString()).putExtra("filename",outputName(videoOnly))
                 }
-                intent.putExtra("url",normalized).putExtra("gifAction",gifAction)
+                intent.putExtra("gifAction",gifAction)
                     .putExtra("videoOnly", videoOnly)
                     .putExtra("index", index.selectedItem.toString().toInt())
-                picker.selected?.let {
+                if(local==null)picker.selected?.let {
                     intent.putExtra("formatId", it.id).putExtra("silent", it.silent)
                 }
                 if (!videoOnly || trim) {
@@ -314,8 +398,55 @@ class MainActivity : ComponentActivity() {
                     if(!videoOnly)gifOptions.put(intent)
                 }
             }
-            startForegroundService(intent)
+            rememberOptions()
+            enter(intent)
         } catch (e: Exception) { status.text = e.message; Toast.makeText(this,e.message,Toast.LENGTH_SHORT).show() }
+    }
+    private fun rememberOptions(){
+        if(::gifOptions.isInitialized)remembered.write(mode,width.progress+100,fps.progress+1,gifOptions)
+    }
+    override fun onStop(){
+        rememberOptions()
+        super.onStop()
+    }
+    private fun manageCache(){
+        fun blocked():Boolean{
+            if(!busy())return false
+            Toast.makeText(this,"請等候匯入或轉換完成。",Toast.LENGTH_SHORT).show()
+            return true
+        }
+        if(blocked())return
+        lifecycleScope.launch{
+            val size=withContext(Dispatchers.IO){WorkCache.size(cacheDir)}
+            if(isFinishing || isDestroyed || blocked())return@launch
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("影片快取 · "+android.text.format.Formatter.formatFileSize(this@MainActivity,size))
+                .setMessage("清理將結束目前預覽，移除已匯入的暫存副本、縮圖及 GIF 草稿。下次請重新匯入或偵測影片。\n\n手機原片、已保存檔案、下載紀錄和設定均會保留。")
+                .setNegativeButton("取消",null)
+                .setPositiveButton("清理快取"){_,_->
+                    if(!blocked())clearWorkingFiles()
+                }.show()
+        }
+    }
+    private fun clearWorkingFiles(){
+        clearing=true
+        picker.clearPreviews()
+        ConvertService.forgetCache()
+        val dialog=AlertDialog.Builder(this).setMessage("正在清理影片快取…").setCancelable(false).show()
+        lifecycleScope.launch {
+            try{
+                val remaining=withContext(Dispatchers.IO){WorkCache.clear(cacheDir);WorkCache.size(cacheDir)}
+                status.text=if(remaining==0L)"已清理影片快取。" else
+                    "已清理可移除的快取，尚餘 "+android.text.format.Formatter.formatFileSize(this@MainActivity,remaining)
+                Toast.makeText(this@MainActivity,status.text,Toast.LENGTH_SHORT).show()
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){status.text=Diagnostics.log(this@MainActivity,"清理快取",e)}
+            finally{
+                dialog.dismiss()
+                clearing=false
+                picker.onImportChanged()
+            }
+        }
     }
     private fun showFolder() {
         folderText.text = folder?.let {
@@ -331,6 +462,8 @@ class MainActivity : ComponentActivity() {
         }
     }
     override fun onSaveInstanceState(out: Bundle) {
+        out.putString("import",picker.imported?.absolutePath)
+        out.putString("filename",filename.text.toString())
         picker.crop.save(out)
         gifOptions.save(out)
         out.putString("pendingSave",pendingSave)
@@ -342,7 +475,7 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(out)
     }
     private fun label(text: String, size: Float = 14f): TextView = TextView(this).apply {
-        this.text = text; textSize = size; setTextColor(Color.rgb(24, 35, 52)); setPadding(0, dp(12), 0, dp(8)); root.addView(this)
+        this.text = text; textSize = size; setTextColor(ThemeMode.text(context)); setPadding(0, dp(12), 0, dp(8)); root.addView(this)
     }
     private fun button(text: String, action: () -> Unit): Button = Button(this).apply {
         this.text = text; isAllCaps = false; setOnClickListener { action() }; root.addView(this); controls.add(this)

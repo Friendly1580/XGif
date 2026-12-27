@@ -10,6 +10,8 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import android.net.Uri
+import java.io.File
 import android.view.TextureView
 import android.view.View
 import android.widget.*
@@ -192,6 +194,10 @@ class VideoPicker(
     }
 
     private fun fallback() {
+        if(imported!=null){
+            hint.text="此影片無法預覽，仍可輸入時間剪輯。"
+            return
+        }
         if (manualStream) { origin.text = "串流無法預覽，請切換至本機預覽"; return }
         if (tried) {
             if (picture != null || local != null) hint.text = "此預覽檔無法解碼，請重新偵測或用秒數剪輯。"
@@ -252,6 +258,7 @@ class VideoPicker(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (cache === session) {
+                    Diagnostics.log(a,"預覽快取",e)
                     cache = null
                     picture=null
                     session.close()
@@ -394,10 +401,134 @@ class VideoPicker(
         }
     }
 
+    private val rescan=Button(a).apply { text="重新偵測";setOnClickListener { detect(true) } }
+    private var importTask:Job?=null
+    private var importVersion=0L
+    private var resettingUrl=false
+    var imported:File?=null
+        private set
+    var importing=false
+        private set
+    var onImportChanged:()->Unit={}
+
+    fun importVideo(uri:Uri)=startImport(uri,LocalVideo.newFile(a.cacheDir))
+    fun restoreImport(file:File)=startImport(null,file)
+
+    private fun startImport(uri:Uri?,dest:File) {
+        val version=++importVersion
+        importTask?.cancel()
+        resetMedia(uri!=null)
+        sourceLink=null
+        sourceIndex=1
+        key="import"
+        resettingUrl=true
+        try { if(url.text.isNotEmpty())url.setText("") } finally { resettingUrl=false }
+        rescan.visibility=View.GONE
+        (index.parent as? View)?.visibility=View.GONE
+        imported=null
+        importing=true
+        info.text=if(uri!=null)"正在匯入手機影片…" else "正在重新載入手機影片…"
+        onImportChanged()
+        importTask=a.lifecycleScope.launch {
+            var accepted=false
+            try {
+                val data=LocalVideo.read(a.applicationContext,uri,dest){ bytes,size ->
+                    info.post {
+                        if(version==importVersion && importing) {
+                            val value=if(size>0)"${minOf(99L,bytes*100/size)}%" else "${bytes/1048576} MiB"
+                            info.text="正在匯入手機影片 · $value"
+                        }
+                    }
+                }
+                ensureActive()
+                if(version!=importVersion)return@launch
+                imported=data.file
+                local=data.file
+                localMode=true
+                localSound=data.sound
+                tried=true
+                length=data.ms
+                info.text=data.title+"\n手機影片 · ${data.w} × ${data.h} · "+clock(data.ms)
+                crop.resolution(data.w,data.h,false)
+                crop.source(data.w,data.h)
+                if(uri==null && runCatching { times() }.isSuccess)syncFields()
+                else setTimes(0,minOf(10000,data.ms))
+                showSource()
+                thumbnails()
+                accepted=true
+            } catch(e:CancellationException){throw e}
+            catch(e:Exception){
+                ensureActive()
+                if(version!=importVersion)return@launch
+                Diagnostics.log(a,"手機影片匯入",e)
+                imported=null
+                resetMedia(true)
+                key=""
+                rescan.visibility=View.VISIBLE
+                (index.parent as? View)?.visibility=View.VISIBLE
+                info.text=when(e){
+                    is LocalVideo.Problem->e.message
+                    is SecurityException->"沒有權限讀取影片，請重新選擇檔案。"
+                    else->"無法讀取影片，請確認檔案完整且手機支援此格式。"
+                }
+            } finally {
+                if(version==importVersion){
+                    importing=false
+                    onImportChanged()
+                }
+                if(uri!=null && !accepted)withContext(NonCancellable+Dispatchers.IO){ dest.delete() }
+            }
+        }
+    }
+    private fun detachImport() {
+        if(imported==null && !importing)return
+        importVersion++
+        importTask?.cancel()
+        importTask=null
+        imported=null
+        importing=false
+        rescan.visibility=View.VISIBLE
+        (index.parent as? View)?.visibility=View.VISIBLE
+        onImportChanged()
+    }
+    fun clearImport(){
+        if(imported==null && !importing)return
+        detachImport()
+        detect(true)
+    }
+    fun clearPreviews(){
+        val wasImported=imported!=null || importing
+        detachImport()
+        resetMedia(wasImported)
+        sourceLink=null
+        if(wasImported)key=""
+        info.text=if(url.text.isBlank())"請匯入手機影片或貼上分享連結。" else "已清理預覽快取。按「重新偵測」載入影片。"
+    }
+
+    private fun resetMedia(reset:Boolean){
+        cancelProbe()
+        stop()
+        frames.reset()
+        clearCache()
+        stage.visibility=View.GONE
+        expand.visibility=View.GONE
+        focusEditor.close()
+        length=0
+        if(reset){ crop.reset();setTimes(0,10000) }
+        before=null;typing=false;history.clear();stepping?.cancel()
+        syncFields()
+        streams=emptyList()
+        rejected.clear()
+        options=emptyList()
+        audio=null
+        quality.visibility=View.GONE
+        preview.visibility=View.GONE
+    }
+
     init {
         val line = LinearLayout(a).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
         line.addView(info,LinearLayout.LayoutParams(0,-2,1f))
-        line.addView(Button(a).apply { text = "重新偵測"; setOnClickListener { detect(true) } })
+        line.addView(rescan)
         root.addView(line)
         root.addView(quality)
         root.addView(editor)
@@ -445,17 +576,18 @@ class VideoPicker(
         }
         preview.setOnClickListener { play() }
         quality.onItemSelectedListener = listener {
+            if(imported!=null || importing)return@listener
             stop()
             setCropResolution()
             if (options.isNotEmpty() && caching?.isActive != true) showSource()
         }
-        index.onItemSelectedListener = listener { detect() }
-        url.doAfterTextChanged { detect() }
+        index.onItemSelectedListener = listener { if(imported==null && !importing)detect() }
+        url.doAfterTextChanged { if(!resettingUrl){ detachImport();detect() } }
         start.doAfterTextChanged { syncFields() }
         end.doAfterTextChanged { syncFields(read(end)) }
         a.lifecycle.addObserver(object: androidx.lifecycle.DefaultLifecycleObserver {
             override fun onStop(owner: androidx.lifecycle.LifecycleOwner) { stepping?.cancel();stop() }
-            override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) { frames.reset(); clearCache(); cancelProbe() }
+            override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) { importVersion++;importTask?.cancel();frames.reset(); clearCache(); cancelProbe() }
         })
         detect()
     }
@@ -486,25 +618,10 @@ class VideoPicker(
         if (!force && key == newKey) return
         val reset = key.isNotEmpty() && key != newKey
         key = newKey
-        cancelProbe()
-        stop()
-        clearCache()
+        resetMedia(reset)
         sourceLink = link
         sourceIndex = n
-        frames.reset()
-        stage.visibility = View.GONE
-        expand.visibility=View.GONE
-        focusEditor.close()
-        length = 0
-        if (reset) { crop.reset(); setTimes(0,10000) }
-        before=null;typing=false;history.clear();stepping?.cancel()
-        syncFields()
-        streams = emptyList()
-        rejected.clear()
-        options = emptyList()
-        quality.visibility = View.GONE
-        preview.visibility = View.GONE
-        info.text = if (link == null) "請貼上公開影片分享連結" else "正在偵測影片及可下載畫質…"
+        info.text = if (link == null) "請匯入手機影片或貼上公開分享連結" else "正在偵測影片及可下載畫質…"
         if (link == null) return
         job = a.lifecycleScope.launch {
             delay(650)
@@ -542,7 +659,8 @@ class VideoPicker(
                     if (preview.visibility == View.GONE) fallback()
                 }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
+            catch (e: Exception) {
+                Diagnostics.log(a,"影片偵測",e)
                 info.text = "偵測失敗。請確認連結、網絡及公開權限，或更新擷取引擎後重試。仍可用自動畫質下載。"
             } finally { if (pid == id) pid = null }
         }
@@ -678,7 +796,7 @@ class VideoPicker(
             var prepared = false
             active.addListener(object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
-                    if (active === engine) failed()
+                    if (active === engine) { Diagnostics.log(a,"影片播放",error);failed() }
                 }
                 override fun onVideoSizeChanged(size: VideoSize) {
                     if (active === engine && size.width > 0 && size.height > 0)
