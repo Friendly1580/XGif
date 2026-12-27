@@ -18,7 +18,11 @@ class Filmstrip(context: Context) : View(context) {
     private val scale = resources.displayMetrics.density
     private val grip = 18f*scale
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    val frames = arrayOfNulls<Bitmap>(9)
+    var frames = arrayOfNulls<Bitmap>(9)
+    var request:()->Unit={}
+    fun samples()=PreviewPlan.samples(duration,origin,sizeMs,
+        if(sizeMs>=duration)9 else if(width/scale>520)18 else 12)
+    private val update=Runnable{request()}
     private var duration = 0
     private var lo = 0
     private var hi = 0
@@ -34,6 +38,7 @@ class Filmstrip(context: Context) : View(context) {
         if(duration<=0)return
         val (o,s)=Timeline.window(duration,size,anchor,fraction)
         origin=o;sizeMs=s;invalidate()
+        removeCallbacks(update);postDelayed(update,100)
     }
     fun fit(all:Boolean=false) {
         viewWindow(if(all) duration.toDouble() else (hi-lo)*1.4,(lo+hi)*.5,.5)
@@ -52,6 +57,10 @@ class Filmstrip(context: Context) : View(context) {
         invalidate()
     }
     private val topPx=32*scale
+    override fun onSizeChanged(w:Int,h:Int,oldw:Int,oldh:Int){
+        super.onSizeChanged(w,h,oldw,oldh)
+        removeCallbacks(update);postDelayed(update,80)
+    }
     override fun onDraw(c:Canvas){
         if(duration<=0)return
         val h=height.toFloat()-4*scale
@@ -82,8 +91,7 @@ class Filmstrip(context: Context) : View(context) {
             val box=RectF(l,topPx,l+w,h)
             ink.color=0xff283547.toInt()
             c.drawRect(box,ink)
-            val t=origin+sizeMs*(i+.5)/frames.size
-            val b=frames[(t/duration*frames.lastIndex).roundToInt()] ?: continue
+            val b=frames[i] ?: continue
             val factor=max(w/b.width,box.height()/b.height)
             c.save();c.clipRect(box)
             c.scale(factor,factor,box.centerX(),box.centerY())

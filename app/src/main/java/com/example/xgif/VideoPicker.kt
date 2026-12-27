@@ -49,6 +49,57 @@ class VideoPicker(
     private var sourceLink: String? = null
     private var sourceIndex = 1
     private var tried = false
+    private val pref=a.getSharedPreferences("preview",0)
+    private val expand=Button(a).apply{text="全螢幕剪輯";visibility=View.GONE}
+    private lateinit var focusEditor:FocusEditor
+    private val level=SeekBar(a).apply{max=100;progress=pref.getInt("level",100);contentDescription="預覽音量"}
+    private val mute=CheckBox(a).apply{text="靜音";isChecked=pref.getBoolean("mute",false)}
+    private val volumeText=TextView(a)
+    private val buffered=TextView(a).apply{textSize=12f;visibility=View.GONE}
+    private fun volume(){
+        val value=PreviewPlan.volume(level.progress,mute.isChecked)
+        engine?.volume=value
+        volumeText.text="音量 "+level.progress+"%"
+    }
+    private fun controls(){
+        val row=LinearLayout(a).apply{gravity=android.view.Gravity.CENTER_VERTICAL}
+        row.addView(volumeText)
+        row.addView(level,LinearLayout.LayoutParams(0,-2,1f))
+        row.addView(mute)
+        editor.addView(row)
+        editor.addView(expand)
+        focusEditor=FocusEditor(a,editor,stage,expand)
+        volume()
+        level.setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
+            override fun onStartTrackingTouch(bar:SeekBar){}
+            override fun onProgressChanged(bar:SeekBar,n:Int,user:Boolean){
+                if(user && n>0)mute.isChecked=false
+                volume()
+            }
+            override fun onStopTrackingTouch(bar:SeekBar){pref.edit().putInt("level",bar.progress).apply()}
+        })
+        mute.setOnCheckedChangeListener{_,checked->
+            volume();pref.edit().putBoolean("mute",checked).apply()
+        }
+    }
+    private var bufferTask:Job?=null
+    private fun trackBuffer(active:ExoPlayer,limit:Int){
+        bufferTask?.cancel()
+        bufferTask=a.lifecycleScope.launch{
+            while(engine===active){
+                val n=PreviewPlan.buffered(active.bufferedPosition,limit,localMode)
+                seek.secondaryProgress=n
+                buffered.visibility=View.VISIBLE
+                buffered.text=if(localMode)"本機 · 片段已載入" else
+                    (if(active.playbackState==Player.STATE_BUFFERING)"緩衝中" else "已緩衝")+
+                        " 至 "+clock(n)+" · "+(100L*n/limit)+"%"
+                delay(250)
+            }
+        }
+    }
+    private fun remember(local:Boolean){
+        pref.edit().putString("source",if(local)"local" else "stream").apply()
+    }
     private val cacheAction = Button(a)
 
     private var audio: Quality? = null
@@ -103,6 +154,8 @@ class VideoPicker(
     private fun attachSeek() {
         editor.addView(position)
         editor.addView(seek)
+        seek.secondaryProgressTintList=android.content.res.ColorStateList.valueOf(0xff85d4c7.toInt())
+        editor.addView(buffered)
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(bar: SeekBar) {
                 dragging = true
@@ -157,6 +210,7 @@ class VideoPicker(
         val session = PreviewCache(a.applicationContext)
         cache = session
         local = null
+        picture=null
         preview.visibility = View.GONE
         cacheAction.visibility = View.VISIBLE
         cacheAction.text = "取消快取"
@@ -178,7 +232,7 @@ class VideoPicker(
                         if (cache === session && local == null) {
                             meter.isIndeterminate = value < 0
                             if (value >= 0) meter.progress = value
-                            origin.text = if (value < 0) "正在合併音軌…" else "正在快取預覽：$value%"
+                            origin.text = if(value == -2)"連線中斷，正在重試…" else if (value < 0) "正在合併音軌…" else "正在快取預覽：$value%"
                         }
                     }
                 }
@@ -199,7 +253,9 @@ class VideoPicker(
             catch (e: Exception) {
                 if (cache === session) {
                     cache = null
+                    picture=null
                     session.close()
+                    if(stream()!=null)thumbnails()
                     meter.visibility = View.GONE
                     showSource()
                     cacheAction.text = "重試本機預覽"
@@ -213,6 +269,7 @@ class VideoPicker(
     private fun thumbnails() {
         val src = streams.minByOrNull { it.height }
         stage.visibility = if (src != null || local != null || picture != null) View.VISIBLE else View.GONE
+        expand.visibility=stage.visibility
         frames.load(src,length,if (length > 0) cursor.coerceAtMost(read(end)-1) else 0,picture ?: local) { if (caching?.isActive != true) fallback() }
     }
     private var options = emptyList<Quality>()
@@ -363,13 +420,14 @@ class VideoPicker(
         editor.addView(stage,-1,(188*a.resources.displayMetrics.density).toInt())
         crop.attach(editor)
         attachSeek()
+        editor.addView(preview)
+        controls()
         editor.addView(range)
         editor.addView(strip,-1,(96*a.resources.displayMetrics.density).toInt())
         setupTools()
         editor.addView(hint)
         editor.addView(origin)
         editor.addView(meter)
-        editor.addView(preview)
         editor.addView(cacheAction)
         cacheAction.setOnClickListener {
             if (caching?.isActive == true) {
@@ -386,9 +444,10 @@ class VideoPicker(
                 stop()
                 localMode = !localMode
                 manualStream = !localMode
+                remember(localMode)
                 showSource()
                 frames.seek(cursor)
-            } else downloadPreview()
+            } else { remember(true);downloadPreview() }
         }
         strip.onCut = { lo,hi,t ->
             setTimes(lo,hi,t)
@@ -433,6 +492,8 @@ class VideoPicker(
         sourceIndex = n
         frames.reset()
         stage.visibility = View.GONE
+        expand.visibility=View.GONE
+        focusEditor.close()
         length = 0
         if (reset) { crop.reset(); setTimes(0,10000) }
         before=null;typing=false;history.clear();stepping?.cancel()
@@ -469,7 +530,10 @@ class VideoPicker(
                 syncFields()
                 showSource()
                 cacheAction.visibility = View.VISIBLE
-                if (BiliPreview.candidates(options).isNotEmpty() && editor.visibility == View.VISIBLE) {
+                val preference=pref.getString("source",null)
+                manualStream=preference=="stream" && stream()!=null
+                showSource()
+                if (PreviewPlan.preferLocal(preference,BiliPreview.candidates(options).isNotEmpty(),stream()!=null) && editor.visibility == View.VISIBLE) {
                     downloadPreview()
                 } else {
                     thumbnails()
@@ -528,6 +592,8 @@ class VideoPicker(
 
     private fun stop() {
         pause()
+        bufferTask?.cancel();bufferTask=null
+        buffered.visibility=View.GONE;seek.secondaryProgress=0
         val old = engine
         engine = null
         if (old != null) {
@@ -596,6 +662,8 @@ class VideoPicker(
             engine = active
             player.player = active
             active.setSeekParameters(SeekParameters.EXACT)
+            volume()
+            if(length>0)trackBuffer(active,hi-lo)
             active.setPlaybackSpeed(rate)
             active.repeatMode=if(loop.isChecked) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             val measuring = length == 0

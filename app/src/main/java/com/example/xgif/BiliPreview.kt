@@ -19,6 +19,8 @@ object BiliPreview {
     suspend fun save(q: Quality, file: File, report: (Int)->Unit) {
         var url = requireNotNull(q.preview)
         var redirects = 0
+        var failures=0
+        var expected=-1L
         var offset = 0L
         val limit = 160L*1024*1024
         file.outputStream().buffered().use { out ->
@@ -27,6 +29,7 @@ object BiliPreview {
             while (true) {
                 currentCoroutineContext().ensureActive()
                 require(allowed(url))
+                try {
                 SharedVideo.checkHost(url)
                 val c = URI(url).toURL().openConnection() as HttpsURLConnection
                 try {
@@ -43,12 +46,15 @@ object BiliPreview {
                         url = URI(url).resolve(requireNotNull(c.getHeaderField("Location"))).toString()
                         continue
                     }
+                    if(code in listOf(408,429,500,502,503,504))throw java.io.IOException("HTTP $code")
                     check(code == 206 || (code == 200 && offset == 0L)) { "HTTP $code" }
                     val total = if (code == 206) {
                         val range = c.getHeaderField("Content-Range").orEmpty()
                         require(range.startsWith("bytes $offset-"))
                         range.substringAfter('/').toLong()
                     } else c.contentLengthLong
+                    if(expected>0)check(expected==total)
+                    expected=total
                     check(total <= limit) { "160 MB" }
                     val before = offset
                     c.inputStream.use { input ->
@@ -58,15 +64,22 @@ object BiliPreview {
                             if (n < 0) break
                             offset += n
                             check(offset <= limit) { "160 MB" }
-                            out.write(bytes,0,n)
+                            try { out.write(bytes,0,n) } catch (_:java.io.IOException){error("write") }
                             val pct = if (total > 0) (100*offset/total).toInt().coerceAtMost(99) else 0
                             if (pct != last) { report(pct); last = pct }
                         }
                     }
-                    check(offset > before)
+                    if(offset<=before || (code==200 && total>offset))throw java.io.EOFException()
                     if (total == offset || total < 0) break
                     check(code == 206 && offset < total)
                 } finally { c.disconnect() }
+                } catch(e:java.io.IOException){
+                    currentCoroutineContext().ensureActive()
+                    if(e is javax.net.ssl.SSLException)throw e
+                    val wait=PreviewPlan.retryDelay(failures++) ?: throw e
+                    if(q.height>0)report(-2)
+                    delay(wait)
+                }
             }
         }
     }
