@@ -1,7 +1,6 @@
 package com.example.xgif
 
 import java.io.File
-import javax.imageio.ImageIO
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -60,10 +59,16 @@ class CropFiltersTest {
         val box = CropBox(1f/6,1f/8,.5f,.5f,turns=1,flipX=true)
         val plan = GifPlan(GifQuality(320,256,2),25,0,0,false,0L)
         val out = runBlocking { GifRender(ff,"",temp.root) {}.render(clip,0,400,box,plan,false) }
-        val image = ImageIO.read(out.file)
-        assertEquals(4, image.width)
-        assertEquals(4, image.height)
-        val pixels = (0..15).map { image.getRGB(it % 4, it / 4) and 255 }
+        val header=ByteArray(10)
+        java.io.DataInputStream(out.file.inputStream()).use { it.readFully(header) }
+        assertEquals(listOf(4,0,4,0), header.drop(6).map { it.toInt() })
+        val decode=ProcessBuilder(ff.path,"-nostdin","-loglevel","error","-i",out.file.path,
+            "-frames:v","1","-threads","1","-pix_fmt","rgb24","-f","rawvideo","-")
+            .redirectError(ProcessBuilder.Redirect.INHERIT).start()
+        val rgb=decode.inputStream.use { it.readBytes() }
+        assertEquals(0,decode.waitFor())
+        assertEquals(48,rgb.size)
+        val pixels=(0..15).map { rgb[it*3].toInt() and 255 }
         assertEquals(listOf(9,17,25,33,10,18,26,34,11,19,27,35,12,20,28,36)
             .map { 16 + it * 4 }, pixels)
     }
