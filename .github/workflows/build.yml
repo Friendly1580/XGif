@@ -32,8 +32,9 @@ jobs:
           python3 - <<'PY'
           import pathlib, xml.etree.ElementTree as et
           roots=[et.parse(p).getroot() for p in pathlib.Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml')]
+          assert all(int(r.get('skipped')) == 0 for r in roots)
           print('TEST COUNT',sum(int(r.get('tests')) for r in roots))
-          for name, count in [('GifRenderTest',5),('GifSequenceTest',6),('PreviewPlanTest',8),('TimelineTest',6),('PreviewCacheTest',5), ('PreviewFallbackTest',7)]:
+          for name, count in [('GifRenderTest',5),('GifSequenceTest',7),('PreviewPlanTest',8),('TimelineTest',6),('PreviewCacheTest',5), ('PreviewFallbackTest',7)]:
               root=next(r for r in roots if r.get('name')=='com.example.xgif.'+name)
               assert len(root.findall('testcase')) == count
               for case in root.findall('testcase'):

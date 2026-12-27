@@ -40,7 +40,7 @@ internal class GifRender(
         var q=plan.quality
         val sample=if(estimate)plan.sample(length) else ""
         for(attempt in 1..6){
-            forward.delete();result.delete()
+            forward.delete();result.delete();palette.delete()
             val prefix=if(estimate)"抽樣估算" else if(plan.limit>0)"容量調整 $attempt/6" else "製作 GIF"
             val filter=plan.filter(q,crop?.filter().orEmpty(),sample)
             status("$prefix · 分析 ${q.colors} 色調色盤…")
@@ -55,7 +55,8 @@ internal class GifRender(
                 "-gifflags","0","-global_palette","1","-final_delay",plan.delay,"-loop","-1",forward.absolutePath))
             check(forward.length()>32){"片段沒有可用影格，請調整起點或終點。"}
             status("$prefix · 整理影格及循環…")
-            val info=GifSequence.write(forward,result,plan.direction,plan.loops,plan.dedup)
+            val info=GifSequence.write(forward,result,plan.direction,plan.loops,plan.dedup,
+                if(plan.fps==0 && sample.isEmpty()) (length+5L)/10 else null)
             forward.delete()
             val bytes=result.length()
             if(estimate){

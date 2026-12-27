@@ -47,6 +47,13 @@ class GifSequenceTest {
         assertEquals(p+1,raw.size)
     }
 
+    @Test fun shortFinalDelayCorrectedBeforeReverse(){
+        val out=temp.newFile()
+        val info=GifSequence.write(make(1 to 4,2 to 5,3 to 1),out,1,1,true,13L)
+        assertEquals(13L,info.durationCs)
+        checkOutput(out,1,3 to 4,2 to 5,1 to 4)
+    }
+
     @Test fun reverseKeepsFrameDelays() {
         val out = temp.newFile()
         val info = GifSequence.write(make(0 to 3, 1 to 5, 2 to 2),out,1,1,false)

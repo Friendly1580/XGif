@@ -62,8 +62,8 @@ class ConvertService : Service() {
         val now=System.currentTimeMillis()
         cacheDir.listFiles()?.forEach{f->
             if(f.name.startsWith("job-")) f.deleteRecursively()
-            if((f.name.startsWith("gif-draft-") || f.name.startsWith("gif-source-")) &&
-                now-f.lastModified()>3600000L)f.delete()
+            if(f.name.startsWith("gif-draft-") && (f!=draft?.output?.file || now-f.lastModified()>3600000L)) f.delete()
+            if(f.name.startsWith("gif-source-") && (f!=download?.file || now-f.lastModified()>900000L)) f.delete()
         }
     }
 
@@ -71,6 +71,7 @@ class ConvertService : Service() {
         val estimate=intent.getStringExtra("gifAction")=="estimate"
         val cached=download?.takeIf{it.key==key.source && it.file.isFile && System.currentTimeMillis()-it.time in 0..900000L}
         val input=if(cached!=null) cached.file else {
+            SharedVideo.checkHost(key.source.url)
             download?.file?.delete()
             download=null
             state.value=TaskState(true,"正在下載 GIF 來源影片…")
@@ -83,6 +84,7 @@ class ConvertService : Service() {
             check(original!=null && original.length() in 32L..209715200L){"未取得可用影片或超過 200 MB 限制。"}
             val source=File(cacheDir,"gif-source-${UUID.randomUUID()}.${original.extension}")
             check(original.renameTo(source)){"無法暫存影片。"}
+            source.setLastModified(System.currentTimeMillis())
             download=Download(key.source,source,System.currentTimeMillis())
             source
         }
@@ -168,7 +170,7 @@ if (!intent.getBooleanExtra("update", false) && (intent.getBooleanExtra("videoOn
                     state.value = TaskState(message = "擷取引擎已更新，可以再次嘗試轉換。")
                 } else {
                     val url = SharedVideo.normalize(intent.getStringExtra("url").orEmpty())
-                    SharedVideo.checkHost(url)
+                    if(intent.getBooleanExtra("videoOnly",false)) SharedVideo.checkHost(url)
                     val index = intent.getIntExtra("index", 1).also { require(it in 1..4) }
                     val request = YoutubeDLRequest(url)
                     request.addOption("--no-config")
@@ -243,7 +245,7 @@ if (!intent.getBooleanExtra("update", false) && (intent.getBooleanExtra("videoOn
                 processId = null
                 wake?.let { if (it.isHeld) it.release() }
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf(startId)
+                stopSelf()
             }
         }
         return START_NOT_STICKY

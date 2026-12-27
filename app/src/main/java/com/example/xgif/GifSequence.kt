@@ -79,14 +79,21 @@ internal object GifSequence {
         return frames
     }
 
-    fun write(source: File, dest: File, direction: Int, loops: Int, dedup: Boolean): Info {
+    fun write(source: File, dest: File, direction: Int, loops: Int, dedup: Boolean, targetCs: Long? = null): Info {
         require(direction in 0..2 && loops in 0..65535 && source.canonicalFile != dest.canonicalFile)
         val buf = ByteArray(65536)
         val cmp = ByteArray(buf.size)
         var count = 0
         var duration = 0L
         dest.outputStream().buffered(65536).use { output ->
-            val frames = index(source, output)
+            val frames = index(source, output).toMutableList()
+            // At a clip boundary the GIF muxer may encode the final frame as just 10 ms.
+            // Correct the forward duration before changing the playback order.
+            if (targetCs != null) {
+                val last = frames.last()
+                val tail = targetCs - frames.sumOf { it.delay.toLong() } + last.delay
+                frames[frames.lastIndex] = last.copy(delay = tail.coerceIn(1L,65535L).toInt())
+            }
             if (loops != 1) {
                 output.write(byteArrayOf(0x21, 0xff.toByte(), 11))
                 output.write("NETSCAPE2.0".toByteArray(Charsets.US_ASCII))
