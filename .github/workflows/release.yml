@@ -26,6 +26,13 @@ jobs:
       - uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Provide FFmpeg for GIF integration tests
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          echo "XGIF_TEST_FFMPEG=$(command -v ffmpeg)" >> "$GITHUB_ENV"
       - name: Test and build signed release
         env:
           XGIF_KEYSTORE: ${{ secrets.XGIF_KEYSTORE }}
@@ -58,6 +65,16 @@ jobs:
           unset XGIF_KEYSTORE
           chmod +x gradlew
           ./gradlew --no-daemon testReleaseUnitTest assembleRelease
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as et
+          results = pathlib.Path('app/build/test-results/testReleaseUnitTest')
+          roots = [et.parse(p).getroot() for p in results.glob('TEST-*.xml')]
+          count = sum(int(r.get('tests')) for r in roots)
+          skipped = sum(int(r.get('skipped')) for r in roots)
+          print('RELEASE TESTS:', count, 'SKIPPED:', skipped)
+          assert count >= 86 and skipped == 0
+          assert all(not r.findall('.//failure') and not r.findall('.//error') for r in roots)
+          PY
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | tee "$RUNNER_TEMP/verification.txt"
           grep -Fxi 'Signer #1 certificate SHA-256 digest: 65b35a3a68bf4fa5c9b7199667e4f61b6c8aa16666ef191889d7d3e254360752' "$RUNNER_TEMP/verification.txt"
       - name: Publish signed APK and update manifest together
@@ -78,7 +95,15 @@ jobs:
           shutil.copyfile(root/item['outputFile'],apk)
           with apk.open('rb') as f:
               digest=hashlib.file_digest(f,'sha256').hexdigest()
-          Path('update.json').write_text(json.dumps(dict(versionCode=item['versionCode'],versionName=v,size=apk.stat().st_size,sha256=digest)))
+          notes=Path('release-notes') / f'{v}.md'
+          info=dict(versionCode=item['versionCode'],versionName=v,size=apk.stat().st_size,sha256=digest)
+          if notes.is_file():
+              info['notes']=notes.read_text(encoding='utf-8').strip()[:1400]
+          encoded=json.dumps(info,ensure_ascii=False).encode('utf-8')
+          assert len(encoded)<16384 and 0<info['size']<=536870912
+          Path('update.json').write_bytes(encoded)
+          print("APK metadata:",v,item['versionCode'],info['size'],digest)
+          print("Update manifest SHA-256:",hashlib.sha256(encoded).hexdigest())
           Path('version.txt').write_text(v)
           PY
           version=$(cat version.txt)
@@ -88,8 +113,15 @@ jobs:
               python3 -c "import json; assert json.load(open('update.json'))['versionCode'] > json.load(open('previous/update.json'))['versionCode'], 'Increase versionCode'"
             fi
           fi
-          gh release create "v$version" "XGif-$version.apk" update.json --target "$GITHUB_SHA" --title "XGif $version" --generate-notes --latest
+          notes=(--generate-notes)
+          if [ -s "release-notes/$version.md" ]; then
+            notes=(--notes-file "release-notes/$version.md")
+          fi
+          gh release create "v$version" "XGif-$version.apk" update.json --target "$GITHUB_SHA" --title "XGIF $version" "${notes[@]}" --latest
           gh release view "v$version" --json assets --jq '.assets[].name' > published-files.txt
           grep -Fx "XGif-$version.apk" published-files.txt
           grep -Fx update.json published-files.txt
           test "$(gh release view --json tagName --jq .tagName)" = "v$version"
+          gh release download "v$version" --pattern update.json --dir published
+          cmp update.json published/update.json
+          echo "Published manifest verified"

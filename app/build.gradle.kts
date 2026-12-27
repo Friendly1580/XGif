@@ -9,13 +9,13 @@ android {
         applicationId = "com.example.xgif"
         minSdk = 26
         targetSdk = 35
-        versionCode = 17
+        versionCode = 18
         versionName = "1.9.3"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
     buildTypes.getByName("debug") {
-        applicationIdSuffix = ".tools193r5"
-        versionNameSuffix = "-R5"
+        applicationIdSuffix = ".debug"
+        versionNameSuffix = "-debug"
     }
     val signingPath = System.getenv("XGIF_SIGNING_FILE")
     if (!signingPath.isNullOrBlank()) {

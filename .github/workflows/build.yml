@@ -2,7 +2,7 @@ name: Build APK
 on:
   workflow_dispatch:
   push:
-    branches: [test/tools-193-r5]
+    branches: [main, master]
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -41,11 +41,10 @@ jobs:
                   assert not list(case)
                   print('PASS',case.get('name'))
           PY
-          cp app/build/outputs/apk/debug/app-debug.apk XGIF-1.9.3-R5.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify XGIF-1.9.3-R5.apk
-          sha256sum XGIF-1.9.3-R5.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify app/build/outputs/apk/debug/app-debug.apk
+          sha256sum app/build/outputs/apk/debug/app-debug.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: XGIF-R5
-          path: XGIF-1.9.3-R5.apk
+          name: XGif-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
           compression-level: 0
