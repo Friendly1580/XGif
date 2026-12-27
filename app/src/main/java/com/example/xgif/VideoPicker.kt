@@ -42,7 +42,7 @@ class VideoPicker(
     private val stage = FrameLayout(a)
     private val editor = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
     fun mode(full: Boolean) { stop(); editor.visibility = if (full) View.GONE else View.VISIBLE }
-    fun busy(value: Boolean) { crop.isEnabled = !value; strip.isEnabled = !value; quality.isEnabled = !value }
+    fun busy(value: Boolean) { if(value) pause(); crop.isEnabled = !value; strip.isEnabled = !value; quality.isEnabled = !value }
     private var cache: PreviewCache? = null
     private var caching: Job? = null
     private var local: java.io.File? = null

@@ -19,6 +19,21 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var mode = 0
+    private lateinit var gifOptions:GifOptions
+    private var shown:String?=null
+    private var pendingSave:String?=null
+    private fun savePreview(id:String){
+        val tree=folder
+        if(tree==null){
+            pendingSave=id
+            chooseFolder.launch(null)
+            return
+        }
+        try{
+            startForegroundService(Intent(this,ConvertService::class.java)
+                .putExtra("tree",tree.toString()).putExtra("gifAction","save").putExtra("previewId",id))
+        }catch(e:Exception){status.text=e.message}
+    }
     private fun round(color: Int, radius: Int) = android.graphics.drawable.GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(radius).toFloat()
@@ -62,6 +77,8 @@ class MainActivity : ComponentActivity() {
     private var resultMime = "image/gif"
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
     private val chooseFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        val saving=pendingSave
+        pendingSave=null
         if (uri != null) {
             try {
                 contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
@@ -72,11 +89,13 @@ class MainActivity : ComponentActivity() {
                     contentResolver.releasePersistableUriPermission(old, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                 }
                 showFolder()
+                saving?.let{savePreview(it)}
             } catch (e: Exception) { status.text = "無法保存資料夾權限：${e.message}" }
         }
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingSave=savedInstanceState?.getString("pendingSave")
         folder = prefs.getString("folder", null)?.let(Uri::parse)
         val scroll = ScrollView(this)
         root = LinearLayout(this).apply {
@@ -168,7 +187,24 @@ class MainActivity : ComponentActivity() {
         root = gif
         label("GIF 設定  ·  最長 60 秒",16f)
         width = numberSlider("寬度",100,720,savedInstanceState?.getInt("gifWidthValue",480) ?: 480,"px")
+        val fpsGroup=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        gif.addView(fpsGroup)
+        root=fpsGroup
         fps = numberSlider("播放幀率",1,50,savedInstanceState?.getInt("gifFpsValue",24) ?: 24,"FPS")
+        root=gif
+        gifOptions=GifOptions(gif,controls,fpsGroup,savedInstanceState)
+        val actions=row()
+        fun gifButton(title:String,action:String){
+            val b=Button(this).apply{
+                text=title;textSize=14f;setPadding(0,0,0,0)
+                setOnClickListener{begin(false,gifAction=action)}
+            }
+            controls.add(b)
+            actions.addView(b,flex())
+        }
+        gifButton("估算容量","estimate")
+        gifButton("預覽 GIF","preview")
+        val feedback=label("",13f).apply{visibility=View.GONE}
         root = card()
         folderText = label("",13f).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE }
         showFolder()
@@ -229,6 +265,17 @@ class MainActivity : ComponentActivity() {
                     progress.isIndeterminate = percent == null
                     if (percent != null) progress.progress = percent
                     status.text = state.message
+                    feedback.text=state.message
+                    feedback.visibility=if(state.busy || state.message.startsWith("估計") || state.message.startsWith("處理失敗") || state.previewId!=null)View.VISIBLE else View.GONE
+                    if(state.busy)shown=null
+                    state.previewId?.let{id->
+                        if(id!=shown){
+                            shown=id
+                            val file=ConvertService.previewFile(id)
+                            if(file!=null)showGifPreview(this@MainActivity,file,state.message,state.loops){savePreview(id)}
+                            else feedback.text="預覽已過期，請重新產生。"
+                        }
+                    }
                     result = state.result
                     resultMime = state.mime
                     open.text = if (state.mime == "video/mp4") "播放已保存的影片" else "開啟已保存的 GIF"
@@ -241,14 +288,17 @@ class MainActivity : ComponentActivity() {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    private fun begin(update: Boolean, videoOnly: Boolean = false, trim: Boolean = false) {
+    private fun begin(update: Boolean, videoOnly: Boolean = false, trim: Boolean = false, gifAction:String="export") {
         if (ConvertService.state.value.busy) return
         try {
             val intent = Intent(this, ConvertService::class.java).putExtra("update", update)
             if (!update) {
                 val normalized = SharedVideo.normalize(url.text.toString())
-                val tree = folder ?: throw IllegalArgumentException("請先選擇保存資料夾。")
-                intent.putExtra("url", normalized).putExtra("tree", tree.toString())
+                if(gifAction=="export"){
+                    val tree=folder ?: error("請先選擇保存資料夾。")
+                    intent.putExtra("tree",tree.toString())
+                }
+                intent.putExtra("url",normalized).putExtra("gifAction",gifAction)
                     .putExtra("videoOnly", videoOnly)
                     .putExtra("index", index.selectedItem.toString().toInt())
                 picker.selected?.let {
@@ -261,10 +311,11 @@ class MainActivity : ComponentActivity() {
                     intent.putExtra("trim", trim).putExtra("startMs", lo).putExtra("endMs", hi)
                         .putExtra("width", width.progress + 100)
                         .putExtra("fps", fps.progress + 1)
+                    if(!videoOnly)gifOptions.put(intent)
                 }
             }
             startForegroundService(intent)
-        } catch (e: Exception) { status.text = e.message }
+        } catch (e: Exception) { status.text = e.message; Toast.makeText(this,e.message,Toast.LENGTH_SHORT).show() }
     }
     private fun showFolder() {
         folderText.text = folder?.let {
@@ -281,6 +332,8 @@ class MainActivity : ComponentActivity() {
     }
     override fun onSaveInstanceState(out: Bundle) {
         picker.crop.save(out)
+        gifOptions.save(out)
+        out.putString("pendingSave",pendingSave)
         out.putInt("mode",mode)
         out.putString("url", url.text.toString()); out.putString("start", start.text.toString()); out.putString("seconds", seconds.text.toString())
         out.putInt("gifWidthValue", width.progress + 100)

@@ -14,8 +14,8 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
     buildTypes.getByName("debug") {
-        applicationIdSuffix = ".preview193r2"
-        versionNameSuffix = "-R2"
+        applicationIdSuffix = ".gif193r3"
+        versionNameSuffix = "-R3"
     }
     val signingPath = System.getenv("XGIF_SIGNING_FILE")
     if (!signingPath.isNullOrBlank()) {
@@ -36,6 +36,7 @@ android {
     packaging { jniLibs { useLegacyPackaging = true } }
 }
 dependencies {
+    implementation("pl.droidsonroids.gif:android-gif-drawable:1.2.29")
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")

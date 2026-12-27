@@ -13,10 +13,97 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.util.UUID
 
-data class TaskState(val busy: Boolean = false, val message: String = "貼上影片連結，選擇資料夾即可開始。", val result: Uri? = null, val mime: String = "image/gif")
+data class TaskState(val busy: Boolean = false, val message: String = "貼上影片連結，選擇資料夾即可開始。", val result: Uri? = null, val mime: String = "image/gif", val previewId:String?=null, val loops:Int=0)
 
 class ConvertService : Service() {
-    companion object { val state = MutableStateFlow(TaskState()) }
+    companion object {
+        val state=MutableStateFlow(TaskState())
+        @Volatile private var draft:Draft?=null
+        private var download:Download?=null
+        fun previewFile(id:String)=draft?.takeIf{it.id==id}?.output?.file?.takeIf{it.isFile}
+    }
+    private data class SourceKey(val url:String,val index:Int,val format:String?)
+    private data class RenderKey(val source:SourceKey,val lo:Int,val hi:Int,val crop:CropBox?,val plan:GifPlan)
+    private data class Draft(val id:String,val key:RenderKey,val output:GifOutput)
+    private data class Download(val key:SourceKey,val file:File,val time:Long)
+
+    private fun saveMedia(file:File,folder:DocumentFile,index:Int,video:Boolean,summary:String=""){
+        val ext=if(video)"mp4" else "gif"
+        val mime=if(video)"video/mp4" else "image/gif"
+        val filename="XGif_${index}_${System.currentTimeMillis()}.$ext"
+        state.value=TaskState(true,"正在保存至選定資料夾…")
+        val doc=folder.createFile(mime,filename) ?: error("無法建立 $ext 檔案。")
+        try{
+            val output=contentResolver.openOutputStream(doc.uri,"w") ?: error("無法開啟保存位置。")
+            output.use{out->file.inputStream().use{check(it.copyTo(out)==file.length()){"檔案未完整寫入。"}}}
+        }catch(e:Exception){
+            runCatching{doc.delete()}
+            throw e
+        }
+        state.value=TaskState(message="已保存：$filename\n"+summary.ifEmpty{GifPlan.mb(file.length())},result=doc.uri,mime=mime)
+    }
+
+    private fun folderFor(intent:Intent):DocumentFile {
+        val tree=Uri.parse(intent.getStringExtra("tree") ?: error("請先選擇保存資料夾。"))
+        val folder=DocumentFile.fromTreeUri(applicationContext,tree)
+        check(folder!=null && folder.isDirectory && folder.canWrite()){"無法寫入資料夾，請重新選擇保存位置。"}
+        return folder
+    }
+
+    private fun showOrSave(d:Draft,intent:Intent){
+        if(intent.getStringExtra("gifAction")=="preview"){
+            state.value=TaskState(message=d.output.summary,previewId=d.id,loops=d.key.plan.loops)
+        }else{
+            saveMedia(d.output.file,folderFor(intent),d.key.source.index,false,d.output.summary)
+        }
+    }
+
+    private fun cleanup(){
+        val now=System.currentTimeMillis()
+        cacheDir.listFiles()?.forEach{f->
+            if(f.name.startsWith("job-")) f.deleteRecursively()
+            if((f.name.startsWith("gif-draft-") || f.name.startsWith("gif-source-")) &&
+                now-f.lastModified()>3600000L)f.delete()
+        }
+    }
+
+    private suspend fun renderGif(intent:Intent,dir:File,key:RenderKey,request:YoutubeDLRequest){
+        val estimate=intent.getStringExtra("gifAction")=="estimate"
+        val cached=download?.takeIf{it.key==key.source && it.file.isFile && System.currentTimeMillis()-it.time in 0..900000L}
+        val input=if(cached!=null) cached.file else {
+            download?.file?.delete()
+            download=null
+            state.value=TaskState(true,"正在下載 GIF 來源影片…")
+            processId=UUID.randomUUID().toString()
+            YoutubeDL.getInstance().execute(request,processId,false){pct,_,_->
+                if(pct>=0) state.value=TaskState(true,"正在下載影片：${pct.toInt().coerceIn(0,100)}%")
+            }
+            processId=null
+            val original=dir.listFiles()?.singleOrNull{it.isFile && it.name.startsWith("clip.") && it.extension !in listOf("part","ytdl","temp")}
+            check(original!=null && original.length() in 32L..209715200L){"未取得可用影片或超過 200 MB 限制。"}
+            val source=File(cacheDir,"gif-source-${UUID.randomUUID()}.${original.extension}")
+            check(original.renameTo(source)){"無法暫存影片。"}
+            download=Download(key.source,source,System.currentTimeMillis())
+            source
+        }
+        val packages=File(noBackupFilesDir,"youtubedl-android/packages")
+        val libs=listOf("python","ffmpeg","aria2c").joinToString(":"){File(packages,"$it/usr/lib").absolutePath}
+        val binary=File(applicationInfo.nativeLibraryDir,"libffmpeg.so")
+        val renderer=GifRender(binary,libs,dir){state.value=TaskState(true,it)}
+        val output=renderer.render(input,key.lo,key.hi,key.crop,key.plan,estimate)
+        if(estimate){
+            state.value=TaskState(message=output.summary)
+            return
+        }
+        val id=UUID.randomUUID().toString()
+        val file=File(cacheDir,"gif-draft-$id.gif")
+        check(output.file.renameTo(file)){"無法暫存 GIF。"}
+        val next=Draft(id,key,output.copy(file=file))
+        draft?.output?.file?.delete()
+        draft=next
+        showOrSave(next,intent)
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var processId: String? = null
     private var wake: PowerManager.WakeLock? = null
@@ -36,18 +123,21 @@ class ConvertService : Service() {
         wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "xgif:convert").apply { acquire(30 * 60 * 1000L) }
         scope.launch {
             val dir = File(cacheDir, "job-${UUID.randomUUID()}")
-            var created: DocumentFile? = null
-            var committed = false
             try {
-                // Only this service owns job directories; clear leftovers from a killed process.
-                cacheDir.listFiles()?.filter { it.name.startsWith("job-") }?.forEach { it.deleteRecursively() }
+                cleanup()
+                if(intent.getStringExtra("gifAction")=="save"){
+                    val d=draft
+                    check(d!=null && d.id==intent.getStringExtra("previewId") && d.output.file.isFile){"預覽已過期，請重新產生 GIF。"}
+                    showOrSave(d,intent)
+                    return@launch
+                }
                 check(dir.mkdirs()) { "無法建立暫存目錄。" }
                 engineLock.lock()
                 try {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 // 轉換前嘗試更新；更新失敗時，繼續使用現有引擎。
-if (!intent.getBooleanExtra("update", false)) {
+if (!intent.getBooleanExtra("update", false) && (intent.getBooleanExtra("videoOnly",false) || download==null)) {
     state.value = TaskState(
         true,
         "正在檢查並更新 yt-dlp 引擎…"
@@ -79,9 +169,6 @@ if (!intent.getBooleanExtra("update", false)) {
                 } else {
                     val url = SharedVideo.normalize(intent.getStringExtra("url").orEmpty())
                     SharedVideo.checkHost(url)
-                    val tree = Uri.parse(requireNotNull(intent.getStringExtra("tree")))
-                    val folder = DocumentFile.fromTreeUri(applicationContext, tree)
-                    check(folder != null && folder.isDirectory && folder.canWrite()) { "無法寫入資料夾，請重新選擇保存位置。" }
                     val index = intent.getIntExtra("index", 1).also { require(it in 1..4) }
                     val request = YoutubeDLRequest(url)
                     request.addOption("--no-config")
@@ -98,7 +185,6 @@ if (!intent.getBooleanExtra("update", false)) {
                     val hi = intent.getIntExtra("endMs", 10000)
                     require(lo >= 0 && hi in (lo+1)..86400000 && (videoOnly || hi-lo <= 60000))
                     val start = SharedVideo.time(lo)
-                    val seconds = SharedVideo.time(hi-lo)
                     val chosen = intent.getStringExtra("formatId")?.let {
                         SharedVideo.format(it, intent.getBooleanExtra("silent",false), videoOnly)
                     }
@@ -112,85 +198,52 @@ if (!intent.getBooleanExtra("update", false)) {
                         request.addOption("--merge-output-format", "mp4")
                         request.addOption("--abort-on-unavailable-fragments")
                     } else {
-                        val width = intent.getIntExtra("width", 480).also {
-                            require(it in 100..720) {
-                                "GIF 寬度必須介於 100–720 像素。"
-                            }
+                        val plan=GifPlan(GifQuality(intent.getIntExtra("width",480),intent.getIntExtra("colors",256),
+                            intent.getIntExtra("quality",0)),intent.getIntExtra("fps",24),
+                            intent.getIntExtra("direction",0),intent.getIntExtra("loops",0),
+                            intent.getBooleanExtra("dedup",true),intent.getLongExtra("limit",0))
+                        val key=RenderKey(SourceKey(url,index,chosen),lo,hi,crop,plan)
+                        val previous=draft
+                        if(previous!=null && previous.key==key && previous.output.file.isFile && intent.getStringExtra("gifAction")!="estimate"){
+                            showOrSave(previous,intent)
+                        }else{
+                            request.addOption("--max-filesize","200M")
+                            request.addOption("-f",chosen ?: "bv*[ext=mp4]/bv*")
+                            request.addOption("--abort-on-unavailable-fragments")
+                            renderGif(intent,dir,key,request)
                         }
-                        val fps = intent.getIntExtra("fps", 24).also {
-                            require(it in 1..50) {
-                                "每秒幀數必須介於 1–50。"
-                            }
-                        }
-                        request.addOption("--max-filesize", "200M")
-                        request.addOption("-f", chosen ?: "bv*[ext=mp4]/bv*")
-                        request.addOption("--recode-video", "gif")
-                        // 保留來源畫面，按指定 FPS 重新安排播放時間。
-                        val filter =
-                            "trim=start=$start:duration=$seconds," +
-                            (crop?.filter() ?: "") +
-                            "settb=AVTB," +
-                            "setpts=N/($fps*TB)," +
-                            "scale=w='min($width,iw)':h=-1:flags=lanczos," +
-                            "split[a][b];" +
-                            "[a]palettegen=stats_mode=diff[p];" +
-                            "[b][p]paletteuse=dither=sierra2_4a[out]"
-
-                        // GIF 的延遲單位為 1/100 秒，設定最後一幀的停留時間。
-                        val lastFrameDelay = (100.0 / fps).toInt().coerceAtLeast(1)
-
-                        request.addOption(
-                            "--postprocessor-args",
-                            "VideoConvertor+ffmpeg_o:-filter_complex \"$filter\" " +
-                                "-map -0 -map [out] -an -fps_mode passthrough " +
-                               "-final_delay $lastFrameDelay -loop 0"
-                        )
+                        return@launch
                     }
-                    state.value = TaskState(true, "正在解析及下載第 $index 段影片…")
-                    processId = UUID.randomUUID().toString()
-                    YoutubeDL.getInstance().execute(request, processId, false) { progress, _, line ->
-                        val msg = if (videoOnly && progress >= 100) "正在整理 MP4 影片…"
-                            else if (!videoOnly && (line.contains("VideoConvertor") || progress >= 100)) "正在轉換 GIF，請稍候…"
-                            else if (progress >= 0) "正在下載影片：${progress.toInt().coerceIn(0,100)}%" else "正在解析影片…"
-                        state.value = TaskState(true, msg)
+                    val folder=folderFor(intent)
+                    state.value=TaskState(true,"正在解析及下載第 $index 段影片…")
+                    processId=UUID.randomUUID().toString()
+                    YoutubeDL.getInstance().execute(request,processId,false){pct,_,_->
+                        state.value=TaskState(true,when{
+                            pct>=100->"正在整理 MP4 影片…"
+                            pct>=0->"正在下載影片：${pct.toInt().coerceIn(0,100)}%"
+                            else->"正在解析影片…"
+                        })
                     }
-                    val ext = if (videoOnly) "mp4" else "gif"
-                    val mime = if (videoOnly) "video/mp4" else "image/gif"
-                    val original = File(dir, "clip.$ext")
-                    val media = if (videoOnly && trim && crop != null && original.isFile) {
-                        state.value = TaskState(true, "正在裁切 MP4 畫面…")
+                    val original=File(dir,"clip.mp4")
+                    val media=if(trim && crop!=null && original.isFile){
+                        state.value=TaskState(true,"正在裁切 MP4 畫面…")
                         cropClip(applicationContext,original,crop)
-                    } else original
-                    check(media.isFile && media.length() > 32) {
-                        if (videoOnly) "沒有取得完整 MP4，請確認影片序號及貼文內容。"
-                        else "沒有產生 GIF，請確認影片序號及起始秒數。"
-                    }
-                    val header = ByteArray(12)
-                    java.io.DataInputStream(media.inputStream()).use { it.readFully(header) }
-                    if (videoOnly) {
-                        check(String(header, 4, 4, Charsets.US_ASCII) == "ftyp") { "下載結果不是有效的 MP4。" }
-                    } else {
-                        check(String(header, 0, 6, Charsets.US_ASCII) in setOf("GIF89a", "GIF87a")) { "轉換結果不是有效的 GIF。" }
-                    }
-                    state.value = TaskState(true, "正在保存至選定資料夾…")
-                    val filename = "XGif_${index}_${System.currentTimeMillis()}.$ext"
-                    val document = folder.createFile(mime, filename) ?: error("無法建立 $ext 檔案。")
-                    created = document
-                    val output = contentResolver.openOutputStream(document.uri, "w") ?: error("無法開啟保存位置。")
-                    output.use { out -> media.inputStream().use { check(it.copyTo(out) == media.length()) { "檔案未完整寫入。" } } }
-                    committed = true
-                    state.value = TaskState(message = "已保存：$filename\n大小：${"%.1f".format(media.length() / 1048576.0)} MB", result = document.uri, mime = mime)
+                    }else original
+                    check(media.isFile && media.length()>32){"沒有取得完整 MP4，請確認影片序號及貼文內容。"}
+                    val header=ByteArray(12)
+                    java.io.DataInputStream(media.inputStream()).use{it.readFully(header)}
+                    check(String(header,4,4,Charsets.US_ASCII)=="ftyp"){"下載結果不是有效的 MP4。"}
+                    saveMedia(media,folder,index,true)
                 }
                 } finally { engineLock.unlock() }
             } catch (e: Exception) {
                 state.value = TaskState(message = "處理失敗：${e.message?.take(1200) ?: "未知錯誤"}\n\n請確認網絡、剩餘空間、貼文是否公開且含有影片。若平台更新了介面，可按「更新擷取引擎」後重試。需要登入的貼文不支援。")
             } finally {
-                if (!committed) runCatching { created?.delete() }
                 dir.deleteRecursively()
                 processId = null
                 wake?.let { if (it.isHeld) it.release() }
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopSelf(startId)
             }
         }
         return START_NOT_STICKY
